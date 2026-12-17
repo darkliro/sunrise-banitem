@@ -1,0 +1,38 @@
+name = "sunrise-banitem"
+summary = "Hot-reloadable crash and dupe item/block banlist with per-action and per-world rules."
+description = """
+Blocks crash items, dupe items and dangerous blocks on modded Sunrise servers.
+
+## Features
+
+- Ban rules match exact namespaced IDs (`gregtech:hv_macerator`) or namespace wildcards (`gregtech:*`)
+- Per-action guards for `use`, `place`, `break`, `craft`, `pickup`, `drop` and `all`, plus inventory click/move, block dispense and furnace smelt guards
+- Optional per-world restriction in persisted rules
+- Bypass permissions: `sunrise.banitem.bypass` and `sunrise.banitem.bypass.<pattern>`
+- Rules persisted atomically through `ConfigStore` and exposed via `BanItemService`
+- Hot-reloadable rules
+
+## Commands
+
+Requires `sunrise.banitem.admin`; alias `/bi`
+
+- `/banitem add <pattern> [actions] [reason...]`
+- `/banitem remove <pattern>`
+- `/banitem list`
+- `/banitem check <item_id> [action]`
+- `/banitem reload`
+
+## Requirements
+
+- Sunrise server with Plugin SDK 8.x (API 0.2)
+"""
+authors = ["darkliro"]
+license = "MIT"
+homepage = "https://github.com/darkliro/sunrise-banitem"
+issues = "https://github.com/darkliro/sunrise-banitem/issues"
+icon = "icon.png"
+categories = ["management", "utility"]
+
+[[screenshots]]
+path = "overview.png"
+caption = "sunrise-banitem overview"
