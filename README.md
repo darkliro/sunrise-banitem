@@ -9,8 +9,8 @@ This project is a clean-room Rust implementation targeting the Sunrise SDK 8.1.2
 ## Features
 
 - Ban rules match exact namespaced item/block IDs (`gregtech:hv_macerator`) or namespace wildcards (`gregtech:*`).
-- Per-action guards for `use`, `place`, `break`, `craft`, `pickup`, `drop`, and `all`.
-- Optional per-world restriction in persisted rules (`worlds`), with fail-closed behavior on world-less events.
+- Per-action guards for `use`, `place`, `break`, `craft`, `pickup`, `drop`, and `all`, plus inventory click/move, block dispense, and furnace smelt guards.
+- Optional per-world restriction in persisted rules (`worlds`); world-less events never match world-scoped rules.
 - Bypass permissions: `sunrise.banitem.bypass` (global) and `sunrise.banitem.bypass.<pattern>` (per rule).
 - Rules persist atomically through the SDK `ConfigStore` (`banitem.json`) and are exposed via the `BanItemService` service registry entry.
 - Commands (`sunrise.banitem.admin` required), alias `/bi`:

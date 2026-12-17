@@ -12,9 +12,11 @@ use sunrise_plugin_sdk::command::{ArgSpec, CommandContext, CommandSpec};
 use sunrise_plugin_sdk::config::{ConfigStore, ScopedConfigStore};
 use sunrise_plugin_sdk::error::{SdkError, SdkResult};
 use sunrise_plugin_sdk::event::{Cancellable, EventPriority};
-use sunrise_plugin_sdk::events::block::{BlockBreakEvent, BlockPlaceEvent};
+use sunrise_plugin_sdk::events::block::{BlockBreakEvent, BlockDispenseEvent, BlockPlaceEvent};
 use sunrise_plugin_sdk::events::entity::EntityPickupItemEvent;
-use sunrise_plugin_sdk::events::inventory::CraftItemEvent;
+use sunrise_plugin_sdk::events::inventory::{
+    CraftItemEvent, FurnaceSmeltEvent, InventoryClickEvent, InventoryMoveItemEvent,
+};
 use sunrise_plugin_sdk::events::player::{PlayerDropItemEvent, PlayerInteractEvent};
 use sunrise_plugin_sdk::identity::PlayerId;
 use sunrise_plugin_sdk::manager::{Plugin, PluginContext};
@@ -172,14 +174,13 @@ pub fn normalize_item_ref(raw: &str) -> String {
 }
 
 #[must_use]
-fn pattern_matches(pattern: &str, item_id: &str) -> bool {
-    let pattern = pattern.trim().to_ascii_lowercase();
-    let item = normalize_item_ref(item_id);
+fn pattern_matches_normalized(pattern: &str, normalized_item: &str) -> bool {
     if let Some(namespace) = pattern.strip_suffix(":*") {
-        item.strip_prefix(namespace)
+        normalized_item
+            .strip_prefix(namespace)
             .is_some_and(|rest| rest.starts_with(':'))
     } else {
-        item == pattern
+        normalized_item == pattern
     }
 }
 
@@ -250,7 +251,30 @@ impl BanRule {
 
     #[must_use]
     pub fn matches(&self, item_id: &str, action: Option<BanAction>, world: Option<&str>) -> bool {
-        if !pattern_matches(&self.pattern, item_id) {
+        let item = normalize_item_ref(item_id);
+        let pattern = self.pattern.trim().to_ascii_lowercase();
+        self.matches_impl(&pattern, &item, action, world)
+    }
+
+    #[must_use]
+    fn matches_normalized(
+        &self,
+        normalized_item: &str,
+        action: Option<BanAction>,
+        world: Option<&str>,
+    ) -> bool {
+        self.matches_impl(&self.pattern, normalized_item, action, world)
+    }
+
+    #[must_use]
+    fn matches_impl(
+        &self,
+        pattern: &str,
+        item: &str,
+        action: Option<BanAction>,
+        world: Option<&str>,
+    ) -> bool {
+        if !pattern_matches_normalized(pattern, item) {
             return false;
         }
         let action_ok = match action {
@@ -267,9 +291,9 @@ impl BanRule {
         match &self.worlds {
             None => true,
             Some(list) if list.is_empty() => true,
-            // World-less events cannot prove a rule is scoped elsewhere, so stay fail-closed.
+            // World-less events cannot prove a rule applies to a specific world.
             Some(list) => {
-                world.is_none_or(|w| list.iter().any(|entry| entry.eq_ignore_ascii_case(w)))
+                world.is_some_and(|w| list.iter().any(|entry| entry.eq_ignore_ascii_case(w)))
             }
         }
     }
@@ -294,6 +318,7 @@ struct PersistedRules {
 struct BanState {
     rules: BTreeMap<String, BanRule>,
     dirty: bool,
+    revision: u64,
 }
 
 pub struct BanItemService {
@@ -335,23 +360,30 @@ impl BanItemService {
         let mut state = self.lock_state();
         state.rules = rules;
         state.dirty = false;
+        state.revision = state.revision.wrapping_add(1);
         Ok(())
     }
 
     pub fn persist(&self, store: &dyn ConfigStore) -> SdkResult<()> {
-        let mut state = self.lock_state();
-        if !state.dirty {
-            return Ok(());
-        }
-        let persisted = PersistedRules {
-            version: RULES_VERSION,
-            rules: state.rules.values().cloned().collect(),
+        let (payload, revision) = {
+            let state = self.lock_state();
+            if !state.dirty {
+                return Ok(());
+            }
+            let persisted = PersistedRules {
+                version: RULES_VERSION,
+                rules: state.rules.values().cloned().collect(),
+            };
+            let payload = serde_json::to_string_pretty(&persisted).map_err(|err| {
+                SdkError::ConfigError(format!("failed to serialize ban rules: {err}"))
+            })?;
+            (payload, state.revision)
         };
-        let payload = serde_json::to_string_pretty(&persisted).map_err(|err| {
-            SdkError::ConfigError(format!("failed to serialize ban rules: {err}"))
-        })?;
         store.save_raw(RULES_FILE, &payload)?;
-        state.dirty = false;
+        let mut state = self.lock_state();
+        if state.revision == revision {
+            state.dirty = false;
+        }
         Ok(())
     }
 
@@ -360,11 +392,55 @@ impl BanItemService {
         self.lock_state().dirty
     }
 
+    fn normalized_rule(rule: BanRule) -> BanRule {
+        match rule.clone().normalized() {
+            Ok(normalized) => normalized,
+            Err(_) => rule,
+        }
+    }
+
     #[must_use]
     pub fn add_rule(&self, rule: BanRule) -> Option<BanRule> {
+        let rule = Self::normalized_rule(rule);
+        let key = rule.pattern.clone();
         let mut state = self.lock_state();
         state.dirty = true;
-        state.rules.insert(rule.pattern.clone(), rule)
+        state.revision = state.revision.wrapping_add(1);
+        state.rules.insert(key, rule)
+    }
+
+    pub fn add_rule_persisted(
+        &self,
+        rule: BanRule,
+        store: &dyn ConfigStore,
+    ) -> SdkResult<Option<BanRule>> {
+        let rule = Self::normalized_rule(rule);
+        let key = rule.pattern.clone();
+        let (previous, was_dirty) = {
+            let mut state = self.lock_state();
+            let was_dirty = state.dirty;
+            let previous = state.rules.insert(key.clone(), rule);
+            state.dirty = true;
+            state.revision = state.revision.wrapping_add(1);
+            (previous, was_dirty)
+        };
+        match self.persist(store) {
+            Ok(()) => Ok(previous),
+            Err(err) => {
+                let mut state = self.lock_state();
+                match previous {
+                    Some(previous) => {
+                        state.rules.insert(key, previous);
+                    }
+                    None => {
+                        state.rules.remove(&key);
+                    }
+                }
+                state.dirty = was_dirty;
+                state.revision = state.revision.wrapping_add(1);
+                Err(err)
+            }
+        }
     }
 
     #[must_use]
@@ -374,8 +450,40 @@ impl BanItemService {
         let removed = state.rules.remove(&key);
         if removed.is_some() {
             state.dirty = true;
+            state.revision = state.revision.wrapping_add(1);
         }
         removed
+    }
+
+    pub fn remove_rule_persisted(
+        &self,
+        pattern: &str,
+        store: &dyn ConfigStore,
+    ) -> SdkResult<Option<BanRule>> {
+        let key = pattern.trim().to_ascii_lowercase();
+        let (removed, was_dirty) = {
+            let mut state = self.lock_state();
+            let was_dirty = state.dirty;
+            let removed = state.rules.remove(&key);
+            if removed.is_some() {
+                state.dirty = true;
+                state.revision = state.revision.wrapping_add(1);
+            }
+            (removed, was_dirty)
+        };
+        let Some(removed) = removed else {
+            return Ok(None);
+        };
+        match self.persist(store) {
+            Ok(()) => Ok(Some(removed)),
+            Err(err) => {
+                let mut state = self.lock_state();
+                state.rules.insert(key, removed);
+                state.dirty = was_dirty;
+                state.revision = state.revision.wrapping_add(1);
+                Err(err)
+            }
+        }
     }
 
     #[must_use]
@@ -394,13 +502,13 @@ impl BanItemService {
         let item = normalize_item_ref(item_id);
         let state = self.lock_state();
         if let Some(rule) = state.rules.get(&item)
-            && rule.matches(&item, action, world)
+            && rule.matches_normalized(&item, action, world)
         {
             return Some(rule.clone());
         }
         let mut found: Option<BanRule> = None;
         for rule in state.rules.values() {
-            if rule.pattern.ends_with(":*") && rule.matches(&item, action, world) {
+            if rule.pattern.ends_with(":*") && rule.matches_normalized(&item, action, world) {
                 found = Some(rule.clone());
                 break;
             }
@@ -442,6 +550,20 @@ pub fn blocks_action(
 }
 
 #[must_use]
+fn blocks_any_action(
+    service: &BanItemService,
+    perms: &dyn PermissionProvider,
+    player: PlayerId,
+    item_id: &str,
+    world: Option<&str>,
+) -> bool {
+    let Some(rule) = service.find_match(item_id, None, world) else {
+        return false;
+    };
+    !player_bypasses(perms, player, &rule.pattern)
+}
+
+#[must_use]
 pub fn plugin_meta() -> PluginMeta {
     PluginMeta::new(PLUGIN_NAME, env!("CARGO_PKG_VERSION")).with_api_version(ApiVersion::new(8, 0))
 }
@@ -470,11 +592,6 @@ impl Default for SunriseBanitemPlugin {
     fn default() -> Self {
         Self::new()
     }
-}
-
-fn persist_service(server: &mut dyn ServerContext, service: &BanItemService) -> SdkResult<()> {
-    let config = ScopedConfigStore::new(server.config(), PLUGIN_NAME);
-    service.persist(&config)
 }
 
 fn command_help() -> String {
@@ -547,13 +664,19 @@ fn run_banitem_command(
             };
             let pattern = rule.pattern.clone();
             let action_label = format_actions(&rule.actions);
-            let replaced = service.add_rule(rule).is_some();
-            if let Err(err) = persist_service(server, &service) {
-                server
-                    .logger()
-                    .error(PLUGIN_NAME, &format!("failed to save ban rules: {err}"));
-                return CommandResult::Error(format!("failed to save ban rules: {err}"));
-            }
+            let persisted = {
+                let config = ScopedConfigStore::new(server.config(), PLUGIN_NAME);
+                service.add_rule_persisted(rule, &config)
+            };
+            let replaced = match persisted {
+                Ok(previous) => previous.is_some(),
+                Err(err) => {
+                    server
+                        .logger()
+                        .error(PLUGIN_NAME, &format!("failed to save ban rules: {err}"));
+                    return CommandResult::Error(format!("failed to save ban rules: {err}"));
+                }
+            };
             let verb = if replaced { "Updated" } else { "Added" };
             let message = format!("{verb} ban rule '{pattern}' ({action_label})");
             sink.send_message(&message);
@@ -567,14 +690,21 @@ fn run_banitem_command(
                 Ok(pattern) => pattern,
                 Err(err) => return CommandResult::Usage(format!("invalid pattern: {err}")),
             };
-            if service.remove_rule(&pattern).is_none() {
-                return CommandResult::Error(format!("no ban rule exists for '{pattern}'"));
-            }
-            if let Err(err) = persist_service(server, &service) {
-                server
-                    .logger()
-                    .error(PLUGIN_NAME, &format!("failed to save ban rules: {err}"));
-                return CommandResult::Error(format!("failed to save ban rules: {err}"));
+            let persisted = {
+                let config = ScopedConfigStore::new(server.config(), PLUGIN_NAME);
+                service.remove_rule_persisted(&pattern, &config)
+            };
+            match persisted {
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    return CommandResult::Error(format!("no ban rule exists for '{pattern}'"));
+                }
+                Err(err) => {
+                    server
+                        .logger()
+                        .error(PLUGIN_NAME, &format!("failed to save ban rules: {err}"));
+                    return CommandResult::Error(format!("failed to save ban rules: {err}"));
+                }
             }
             let message = format!("Removed ban rule '{pattern}'");
             sink.send_message(&message);
@@ -825,6 +955,85 @@ impl Plugin for SunriseBanitemPlugin {
             },
         );
 
+        let click_service = Arc::clone(&self.service);
+        ctx.subscribe_cancellable::<InventoryClickEvent>(
+            EventPriority::High,
+            false,
+            move |event, server| {
+                if event.cancelled {
+                    return;
+                }
+                let blocked = event
+                    .current_item
+                    .iter()
+                    .chain(event.cursor.iter())
+                    .any(|item| {
+                        blocks_any_action(
+                            &click_service,
+                            server.permissions(),
+                            event.player,
+                            &item.material.to_string(),
+                            None,
+                        )
+                    });
+                if blocked {
+                    event.set_cancelled(true);
+                }
+            },
+        );
+
+        let move_service = Arc::clone(&self.service);
+        ctx.subscribe_cancellable::<InventoryMoveItemEvent>(
+            EventPriority::High,
+            false,
+            move |event, _server| {
+                if event.cancelled {
+                    return;
+                }
+                let item = event.item.material.to_string();
+                if move_service.find_match(&item, None, None).is_some() {
+                    event.set_cancelled(true);
+                }
+            },
+        );
+
+        let dispense_service = Arc::clone(&self.service);
+        ctx.subscribe_cancellable::<BlockDispenseEvent>(
+            EventPriority::High,
+            false,
+            move |event, _server| {
+                if event.cancelled {
+                    return;
+                }
+                let item = event.item.material.to_string();
+                if dispense_service
+                    .find_match(&item, None, Some(event.world.as_str()))
+                    .is_some()
+                {
+                    event.set_cancelled(true);
+                }
+            },
+        );
+
+        let smelt_service = Arc::clone(&self.service);
+        ctx.subscribe_cancellable::<FurnaceSmeltEvent>(
+            EventPriority::High,
+            false,
+            move |event, _server| {
+                if event.cancelled {
+                    return;
+                }
+                let blocked = [&event.source, &event.result].iter().any(|item| {
+                    smelt_service
+                        .find_match(&item.material.to_string(), None, None)
+                        .is_some()
+                });
+                if blocked {
+                    event.set_cancelled(true);
+                }
+            },
+        );
+
         ctx.register_command(
             CommandSpec::new(COMMAND_NAME)
                 .alias(COMMAND_ALIAS)
@@ -914,7 +1123,7 @@ mod tests {
             Some(BanAction::Pickup),
             Some("overworld")
         ));
-        assert!(wildcard.matches("gregtech:hv_macerator", Some(BanAction::Pickup), None));
+        assert!(!wildcard.matches("gregtech:hv_macerator", Some(BanAction::Pickup), None));
         assert!(!wildcard.matches(
             "gregtech:hv_macerator",
             Some(BanAction::Pickup),
@@ -984,6 +1193,89 @@ mod tests {
         assert_eq!(restored.list_rules(), service.list_rules());
         assert!(!restored.is_dirty());
         assert!(restored.load_from(Some("not json")).is_err());
+    }
+
+    struct FailingStore;
+
+    impl ConfigStore for FailingStore {
+        fn load_raw(&self, _path: &str) -> SdkResult<Option<String>> {
+            Ok(None)
+        }
+
+        fn save_raw(&self, _path: &str, _contents: &str) -> SdkResult<()> {
+            Err(SdkError::ConfigError("disk full".to_owned()))
+        }
+
+        fn exists(&self, _path: &str) -> bool {
+            false
+        }
+
+        fn delete(&self, _path: &str) -> SdkResult<bool> {
+            Ok(false)
+        }
+    }
+
+    #[test]
+    fn persist_failure_rolls_back_add_and_remove() {
+        let store = FailingStore;
+        let service = BanItemService::new();
+        let original = match BanRule::new("gregtech:hv_macerator", actions("place"), "v1") {
+            Ok(rule) => rule,
+            Err(err) => panic!("valid rule rejected: {err}"),
+        };
+        assert!(
+            service
+                .add_rule_persisted(original.clone(), &store)
+                .is_err()
+        );
+        assert!(service.list_rules().is_empty());
+        assert!(!service.is_dirty());
+
+        let seeded = BanItemService::new();
+        let _ = seeded.add_rule(original.clone());
+        assert!(seeded.is_dirty());
+        // A successful persist clears dirty; rollback must restore the prior dirty state.
+        let replacement = match BanRule::new("gregtech:hv_macerator", actions("break"), "v2") {
+            Ok(rule) => rule,
+            Err(err) => panic!("valid rule rejected: {err}"),
+        };
+        let plain_store = sunrise_plugin_sdk::config::MemoryConfigStore::new();
+        assert!(seeded.add_rule_persisted(replacement, &plain_store).is_ok());
+        assert_eq!(
+            seeded.list_rules(),
+            vec![
+                match BanRule::new("gregtech:hv_macerator", actions("break"), "v2") {
+                    Ok(rule) => rule,
+                    Err(err) => panic!("valid rule rejected: {err}"),
+                }
+            ]
+        );
+        assert!(!seeded.is_dirty());
+
+        let failed_add = match BanRule::new("gregtech:hv_macerator", actions("drop"), "v3") {
+            Ok(rule) => rule,
+            Err(err) => panic!("valid rule rejected: {err}"),
+        };
+        assert!(seeded.add_rule_persisted(failed_add, &store).is_err());
+        assert_eq!(
+            seeded.list_rules(),
+            vec![
+                match BanRule::new("gregtech:hv_macerator", actions("break"), "v2") {
+                    Ok(rule) => rule,
+                    Err(err) => panic!("valid rule rejected: {err}"),
+                }
+            ]
+        );
+        assert!(!seeded.is_dirty());
+
+        assert!(
+            seeded
+                .remove_rule_persisted("gregtech:hv_macerator", &store)
+                .is_err()
+        );
+        assert_eq!(seeded.list_rules().len(), 1);
+        assert_eq!(seeded.list_rules()[0].reason, "v2");
+        assert!(!seeded.is_dirty());
     }
 
     #[test]

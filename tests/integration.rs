@@ -10,21 +10,23 @@ use sunrise_plugin_sdk::actor::{CommandActor, VecMessageSink};
 use sunrise_plugin_sdk::config::ConfigStore;
 use sunrise_plugin_sdk::entity::{EntityId, EquipmentSlot};
 use sunrise_plugin_sdk::event::{Cancellable, dispatch_event, dispatch_event_observe};
-use sunrise_plugin_sdk::events::block::{BlockBreakEvent, BlockPlaceEvent};
+use sunrise_plugin_sdk::events::block::{BlockBreakEvent, BlockDispenseEvent, BlockPlaceEvent};
 use sunrise_plugin_sdk::events::entity::EntityPickupItemEvent;
-use sunrise_plugin_sdk::events::inventory::CraftItemEvent;
+use sunrise_plugin_sdk::events::inventory::{
+    CraftItemEvent, FurnaceSmeltEvent, InventoryClickEvent, InventoryMoveItemEvent,
+};
 use sunrise_plugin_sdk::events::player::{
     EventResult, InteractAction, PlayerDropItemEvent, PlayerInteractEvent, PlayerQuitEvent,
 };
-use sunrise_plugin_sdk::identity::{PlayerId, PlayerRef, WorldId};
-use sunrise_plugin_sdk::inventory::{ClickType, InventoryAction};
+use sunrise_plugin_sdk::identity::{InventoryId, PlayerId, PlayerRef, WorldId};
+use sunrise_plugin_sdk::inventory::{ClickType, InventoryAction, InventoryKind};
 use sunrise_plugin_sdk::item::{ItemStack, MaterialId};
 use sunrise_plugin_sdk::live_host::LiveServerHost;
 use sunrise_plugin_sdk::manager::{PluginManager, PluginState};
 use sunrise_plugin_sdk::pdc::NamespacedKey;
 use sunrise_plugin_sdk::permission::{MapPermissionProvider, Tristate};
 use sunrise_plugin_sdk::plugin::CommandResult;
-use sunrise_plugin_sdk::spatial::{BlockPos, Location};
+use sunrise_plugin_sdk::spatial::{BlockPos, Location, Vec3};
 use sunrise_plugin_sdk::world::{BlockState, MockWorld, World};
 
 fn ok<T, E: std::fmt::Display>(result: Result<T, E>) -> T {
@@ -138,6 +140,61 @@ fn pickup_event(entity: EntityId, item: &str) -> EntityPickupItemEvent {
     }
 }
 
+fn click_event(
+    player: PlayerId,
+    current: Option<&str>,
+    cursor: Option<&str>,
+) -> InventoryClickEvent {
+    InventoryClickEvent {
+        player,
+        inventory_id: InventoryId::new(9),
+        inventory_kind: InventoryKind::Chest(27),
+        holder: None,
+        title: None,
+        clicked_section: None,
+        slot: 0,
+        raw_slot: 0,
+        click: ClickType::Left,
+        action: InventoryAction::PickupAll,
+        current_item: current.map(|item| stack(item, 1)),
+        cursor: cursor.map(|item| stack(item, 1)),
+        hotbar_button: None,
+        cancelled: false,
+    }
+}
+
+fn move_item_event(item: &str) -> InventoryMoveItemEvent {
+    InventoryMoveItemEvent {
+        source_kind: InventoryKind::Chest(27),
+        destination_kind: InventoryKind::Hopper,
+        item: stack(item, 1),
+        source_holder: None,
+        destination_holder: None,
+        source_slot: Some(0),
+        destination_slot: Some(0),
+        cancelled: false,
+    }
+}
+
+fn dispense_event(world: &WorldId, item: &str) -> BlockDispenseEvent {
+    BlockDispenseEvent {
+        pos: BlockPos::new(2, 64, 2),
+        world: world.clone(),
+        item: stack(item, 1),
+        velocity: Vec3::new(0.0, 0.0, 0.0),
+        cancelled: false,
+    }
+}
+
+fn smelt_event(source: &str, result: &str) -> FurnaceSmeltEvent {
+    FurnaceSmeltEvent {
+        block: BlockPos::new(2, 64, 2),
+        source: stack(source, 1),
+        result: stack(result, 1),
+        cancelled: false,
+    }
+}
+
 struct Booted {
     manager: PluginManager,
     host: LiveServerHost,
@@ -210,6 +267,34 @@ fn lifecycle_registers_command_service_and_all_event_listeners() {
             .host
             .event_bus()
             .listener_count_for::<EntityPickupItemEvent>(),
+        1
+    );
+    assert_eq!(
+        booted
+            .host
+            .event_bus()
+            .listener_count_for::<InventoryClickEvent>(),
+        1
+    );
+    assert_eq!(
+        booted
+            .host
+            .event_bus()
+            .listener_count_for::<InventoryMoveItemEvent>(),
+        1
+    );
+    assert_eq!(
+        booted
+            .host
+            .event_bus()
+            .listener_count_for::<BlockDispenseEvent>(),
+        1
+    );
+    assert_eq!(
+        booted
+            .host
+            .event_bus()
+            .listener_count_for::<FurnaceSmeltEvent>(),
         1
     );
     let registered = ok(booted.host.services().require::<BanItemService>());
@@ -433,6 +518,103 @@ fn rules_persist_across_disable_and_fresh_plugin_enable() {
     assert_eq!(service.list_rules()[0].pattern, "gregtech:hv_macerator");
     assert_eq!(service.list_rules()[0].reason, "persistent");
     ok(manager.disable_all(&mut booted.host));
+}
+
+#[test]
+fn inventory_dispense_and_smelt_guards_block_banned_items() {
+    let player = PlayerId::new(21);
+    let mut booted = boot(MapPermissionProvider::new());
+    let world = ok(WorldId::new("overworld"));
+    let (result, _) = dispatch(
+        &mut booted.host,
+        &CommandActor::console(),
+        "/banitem add gregtech:* all crash",
+    );
+    assert!(matches!(result, Ok(CommandResult::Ok(Some(_)))));
+
+    let mut click_current = click_event(player, Some("gregtech:hv_macerator"), None);
+    ok(dispatch_event(&mut booted.host, &mut click_current));
+    assert!(click_current.cancelled);
+
+    let mut click_cursor = click_event(
+        player,
+        Some("minecraft:stone"),
+        Some("gregtech:hv_macerator"),
+    );
+    ok(dispatch_event(&mut booted.host, &mut click_cursor));
+    assert!(click_cursor.cancelled);
+
+    let mut click_ok = click_event(player, Some("minecraft:stone"), None);
+    ok(dispatch_event(&mut booted.host, &mut click_ok));
+    assert!(!click_ok.cancelled);
+
+    let mut move_blocked = move_item_event("gregtech:hv_macerator");
+    ok(dispatch_event(&mut booted.host, &mut move_blocked));
+    assert!(move_blocked.cancelled);
+
+    let mut move_ok = move_item_event("minecraft:stone");
+    ok(dispatch_event(&mut booted.host, &mut move_ok));
+    assert!(!move_ok.cancelled);
+
+    let mut dispense_blocked = dispense_event(&world, "gregtech:hv_macerator");
+    ok(dispatch_event(&mut booted.host, &mut dispense_blocked));
+    assert!(dispense_blocked.cancelled);
+
+    let mut dispense_ok = dispense_event(&world, "minecraft:stone");
+    ok(dispatch_event(&mut booted.host, &mut dispense_ok));
+    assert!(!dispense_ok.cancelled);
+
+    let mut smelt_result_blocked = smelt_event("minecraft:raw_iron", "gregtech:hv_macerator");
+    ok(dispatch_event(&mut booted.host, &mut smelt_result_blocked));
+    assert!(smelt_result_blocked.cancelled);
+
+    let mut smelt_source_blocked = smelt_event("gregtech:hv_macerator", "minecraft:iron_ingot");
+    ok(dispatch_event(&mut booted.host, &mut smelt_source_blocked));
+    assert!(smelt_source_blocked.cancelled);
+
+    let mut smelt_ok = smelt_event("minecraft:raw_iron", "minecraft:iron_ingot");
+    ok(dispatch_event(&mut booted.host, &mut smelt_ok));
+    assert!(!smelt_ok.cancelled);
+
+    ok(booted.manager.disable_all(&mut booted.host));
+}
+
+#[test]
+fn world_scoped_rules_do_not_block_world_less_events() {
+    let player = PlayerId::new(22);
+    let mut booted = boot(MapPermissionProvider::new());
+    let payload = r#"{"version":1,"rules":[{"pattern":"gregtech:*","actions":["all"],"worlds":["nether"],"reason":"nether only"}]}"#;
+    ok(booted
+        .host
+        .server()
+        .config()
+        .save_raw(&format!("{PLUGIN_NAME}/{RULES_FILE}"), payload));
+    let (result, _) = dispatch(
+        &mut booted.host,
+        &CommandActor::console(),
+        "/banitem reload",
+    );
+    assert!(matches!(result, Ok(CommandResult::Ok(Some(_)))));
+
+    let mut craft = craft_event(player, "gregtech:hv_macerator");
+    ok(dispatch_event(&mut booted.host, &mut craft));
+    assert!(!craft.cancelled);
+
+    let mut drop = drop_event(player, "gregtech:hv_macerator");
+    ok(dispatch_event(&mut booted.host, &mut drop));
+    assert!(!drop.cancelled);
+
+    let overworld = ok(WorldId::new("overworld"));
+    let mut place_overworld = place_event(&overworld, player, "gregtech:hv_macerator");
+    ok(dispatch_event(&mut booted.host, &mut place_overworld));
+    assert!(!place_overworld.cancelled);
+
+    let nether = ok(WorldId::new("nether"));
+    let mut place_nether = place_event(&nether, player, "gregtech:hv_macerator");
+    ok(dispatch_event(&mut booted.host, &mut place_nether));
+    assert!(place_nether.cancelled);
+
+    ok(booted.manager.disable_all(&mut booted.host));
 }
 
 #[test]
