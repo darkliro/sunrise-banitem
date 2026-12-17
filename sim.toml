@@ -1,0 +1,84 @@
+plugin_type = "SunriseBanitemPlugin"
+
+[[cases]]
+name = "place_ban_and_bypass"
+actions = [
+    "join Alex",
+    "grant_perm Alex sunrise.banitem.admin",
+    "cmd Alex /banitem add gregtech:hv_macerator place crash duplicate machine",
+    "assert_msg Added ban rule",
+    "place Alex 4 64 0 gregtech:hv_macerator",
+    "assert_block 4 64 0 air",
+    "place Alex 4 64 0 stone",
+    "assert_block 4 64 0 stone",
+    "grant_perm Alex sunrise.banitem.bypass.gregtech:hv_macerator",
+    "place Alex 5 64 0 gregtech:hv_macerator",
+    "assert_block 5 64 0 gregtech:hv_macerator",
+    "quit Alex",
+]
+
+[[cases]]
+name = "wildcard_break_and_alias"
+actions = [
+    "join Steve",
+    "grant_perm Steve sunrise.banitem.admin",
+    "cmd Steve /bi add gregtech:* break breaker exploit",
+    "assert_msg Added ban rule",
+    "place Steve 1 64 0 gregtech:hv_macerator",
+    "assert_block 1 64 0 gregtech:hv_macerator",
+    "break Steve 1 64 0",
+    "assert_block 1 64 0 gregtech:hv_macerator",
+    "place Steve 2 64 0 stone",
+    "break Steve 2 64 0",
+    "assert_block 2 64 0 air",
+    "quit Steve",
+]
+
+[[cases]]
+name = "list_check_reload_crash_remove"
+actions = [
+    "join Dana",
+    "grant_perm Dana sunrise.banitem.admin",
+    "cmd Dana /banitem add gregtech:hv_macerator place",
+    "assert_msg Added ban rule",
+    "cmd Dana /banitem list",
+    "assert_msg gregtech:hv_macerator",
+    "cmd Dana /banitem check gregtech:hv_macerator place",
+    "assert_msg Banned:",
+    "cmd Dana /banitem check gregtech:hv_macerator break",
+    "assert_msg not banned",
+    "cmd Dana /banitem check gregtech:hv_macerator",
+    "assert_msg Banned:",
+    "reload",
+    "place Dana 7 64 0 gregtech:hv_macerator",
+    "assert_block 7 64 0 air",
+    "crash_restart",
+    "place Dana 8 64 0 gregtech:hv_macerator",
+    "assert_block 8 64 0 air",
+    "cmd Dana /banitem remove gregtech:hv_macerator",
+    "assert_msg Removed ban rule",
+    "place Dana 9 64 0 gregtech:hv_macerator",
+    "assert_block 9 64 0 gregtech:hv_macerator",
+    "cmd Dana /banitem list",
+    "assert_msg No ban rules configured",
+    "quit Dana",
+]
+
+[[cases]]
+name = "console_commands_and_usage"
+actions = [
+    "join Casey",
+    "console_cmd /banitem",
+    "assert_msg Usage: /banitem",
+    "console_cmd /banitem list",
+    "assert_msg No ban rules configured",
+    "console_cmd /banitem add bettermod:crash_item all dupe crash item",
+    "assert_msg Added ban rule",
+    "console_cmd /banitem list",
+    "assert_msg bettermod:crash_item",
+    "console_cmd /banitem check bettermod:crash_item drop",
+    "assert_msg Banned:",
+    "console_cmd /banitem reload",
+    "assert_msg Reloaded 1 ban rule",
+    "quit Casey",
+]
