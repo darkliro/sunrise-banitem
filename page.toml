@@ -33,9 +33,8 @@ authors = ["darkliro"]
 license = "PolyForm-Shield-1.0.0"
 homepage = "https://github.com/darkliro/sunrise-banitem"
 issues = "https://github.com/darkliro/sunrise-banitem/issues"
-icon = "icon.png"
 categories = ["management", "utility"]
 
 [[screenshots]]
-path = "overview.png"
+path = "page/overview.png"
 caption = "sunrise-banitem overview"
