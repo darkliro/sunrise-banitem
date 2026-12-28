@@ -7,8 +7,10 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde::{Deserialize, Serialize};
 use sunrise_plugin_sdk::actor::MessageSink;
+use sunrise_plugin_sdk::admin_panel::{EvidenceRef, PanelDescriptor, PanelWidget};
 use sunrise_plugin_sdk::brigadier::ArgumentType;
 use sunrise_plugin_sdk::command::{ArgSpec, CommandContext, CommandSpec};
+use sunrise_plugin_sdk::component::Component;
 use sunrise_plugin_sdk::config::{ConfigStore, ScopedConfigStore};
 use sunrise_plugin_sdk::error::{SdkError, SdkResult};
 use sunrise_plugin_sdk::event::{Cancellable, EventPriority};
@@ -16,17 +18,24 @@ use sunrise_plugin_sdk::events::block::{BlockBreakEvent, BlockDispenseEvent, Blo
 use sunrise_plugin_sdk::events::entity::EntityPickupItemEvent;
 use sunrise_plugin_sdk::events::inventory::{
     CraftItemEvent, FurnaceSmeltEvent, InventoryClickEvent, InventoryMoveItemEvent,
+    PrepareItemCraftEvent,
 };
 use sunrise_plugin_sdk::events::player::{PlayerDropItemEvent, PlayerInteractEvent};
 use sunrise_plugin_sdk::identity::PlayerId;
+use sunrise_plugin_sdk::inventory::InventoryKind;
+use sunrise_plugin_sdk::item::{ItemStack, MaterialId};
 use sunrise_plugin_sdk::manager::{Plugin, PluginContext};
+use sunrise_plugin_sdk::nbt::{NbtCompound, NbtValue};
+use sunrise_plugin_sdk::pdc::NamespacedKey;
 use sunrise_plugin_sdk::permission::PermissionProvider;
 use sunrise_plugin_sdk::plugin::{ApiVersion, CommandResult, PluginMeta};
 use sunrise_plugin_sdk::server::ServerContext;
+use sunrise_plugin_sdk::tags::RegistryLookup;
 
 pub const PLUGIN_NAME: &str = "sunrise-banitem";
 pub const COMMAND_NAME: &str = "banitem";
 pub const COMMAND_ALIAS: &str = "bi";
+pub const PANEL_ID: &str = "sunrise-banitem";
 pub const ADMIN_PERMISSION: &str = "sunrise.banitem.admin";
 pub const BYPASS_PERMISSION: &str = "sunrise.banitem.bypass";
 pub const RULES_FILE: &str = "banitem.json";
@@ -115,15 +124,21 @@ pub fn format_actions(actions: &BTreeSet<BanAction>) -> String {
         .join(",")
 }
 
-/// Validates and normalizes a ban pattern: an exact `namespace:path` or `namespace:*` wildcard.
+/// Validates and normalizes a ban pattern: an exact `namespace:path`, `namespace:*`, or tag `#namespace:tag`.
 pub fn validate_pattern(pattern: &str) -> Result<String, String> {
     let normalized = pattern.trim().to_ascii_lowercase();
     if normalized.is_empty() {
         return Err("pattern must not be empty".to_owned());
     }
-    let Some((namespace, path)) = normalized.split_once(':') else {
+    let body = normalized.strip_prefix('#').unwrap_or(normalized.as_str());
+    if body.is_empty() {
         return Err(format!(
-            "pattern '{pattern}' must be namespaced like 'modid:item' or 'modid:*'"
+            "pattern '{pattern}' must be namespaced like 'modid:item', 'modid:*', or '#modid:tag'"
+        ));
+    }
+    let Some((namespace, path)) = body.split_once(':') else {
+        return Err(format!(
+            "pattern '{pattern}' must be namespaced like 'modid:item', 'modid:*', or '#modid:tag'"
         ));
     };
     if namespace.is_empty() || path.is_empty() {
@@ -149,7 +164,7 @@ pub fn validate_pattern(pattern: &str) -> Result<String, String> {
     }
     if path.contains('*') {
         return Err(format!(
-            "pattern '{pattern}': wildcard is only supported as '<namespace>:*'"
+            "pattern '{pattern}': wildcard is only supported as '<namespace>:*' or '#<namespace>:*'"
         ));
     }
     if !path
@@ -174,8 +189,31 @@ pub fn normalize_item_ref(raw: &str) -> String {
 }
 
 #[must_use]
-fn pattern_matches_normalized(pattern: &str, normalized_item: &str) -> bool {
-    if let Some(namespace) = pattern.strip_suffix(":*") {
+fn pattern_matches_normalized(
+    pattern: &str,
+    normalized_item: &str,
+    lookup: Option<&dyn RegistryLookup>,
+) -> bool {
+    if let Some(tag) = pattern.strip_prefix('#') {
+        let Some(lookup) = lookup else {
+            return false;
+        };
+        let Ok(material) = MaterialId::parse(normalized_item) else {
+            return false;
+        };
+        if let Some(namespace) = tag.strip_suffix(":*") {
+            lookup
+                .item_tags(&material)
+                .iter()
+                .chain(lookup.block_tags(&material).iter())
+                .any(|key| key.namespace() == namespace)
+        } else {
+            let Ok(key) = NamespacedKey::parse(tag) else {
+                return false;
+            };
+            lookup.item_in_tag(&material, &key) || lookup.block_in_tag(&material, &key)
+        }
+    } else if let Some(namespace) = pattern.strip_suffix(":*") {
         normalized_item
             .strip_prefix(namespace)
             .is_some_and(|rest| rest.starts_with(':'))
@@ -184,11 +222,74 @@ fn pattern_matches_normalized(pattern: &str, normalized_item: &str) -> bool {
     }
 }
 
+/// Predicate matched against an item stack's raw NBT components.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum NbtPredicate {
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    String(String),
+    List(Vec<NbtPredicate>),
+    Compound(BTreeMap<String, NbtPredicate>),
+}
+
+impl NbtPredicate {
+    #[must_use]
+    pub fn matches(&self, value: &NbtValue) -> bool {
+        match (self, value) {
+            (Self::Bool(expected), NbtValue::Byte(actual)) => (*actual != 0) == *expected,
+            (Self::Int(expected), NbtValue::Byte(actual)) => i64::from(*actual) == *expected,
+            (Self::Int(expected), NbtValue::Short(actual)) => i64::from(*actual) == *expected,
+            (Self::Int(expected), NbtValue::Int(actual)) => i64::from(*actual) == *expected,
+            (Self::Int(expected), NbtValue::Long(actual)) => *actual == *expected,
+            (Self::Float(expected), NbtValue::Byte(actual)) => f64::from(*actual) == *expected,
+            (Self::Float(expected), NbtValue::Short(actual)) => f64::from(*actual) == *expected,
+            (Self::Float(expected), NbtValue::Int(actual)) => f64::from(*actual) == *expected,
+            (Self::Float(expected), NbtValue::Long(actual)) => *actual as f64 == *expected,
+            (Self::Float(expected), NbtValue::Float(actual)) => f64::from(*actual) == *expected,
+            (Self::Float(expected), NbtValue::Double(actual)) => *actual == *expected,
+            (Self::String(expected), NbtValue::String(actual)) => actual == expected,
+            (Self::List(expected), NbtValue::List(actual)) => {
+                expected.len() == actual.len()
+                    && expected
+                        .iter()
+                        .zip(actual.iter())
+                        .all(|(predicate, item)| predicate.matches(item))
+            }
+            (Self::Compound(expected), NbtValue::Compound(actual)) => {
+                compound_matches(expected, actual)
+            }
+            _ => false,
+        }
+    }
+}
+
+#[must_use]
+fn compound_matches(predicates: &BTreeMap<String, NbtPredicate>, compound: &NbtCompound) -> bool {
+    predicates.iter().all(|(path, predicate)| {
+        resolve_nbt_path(compound, path).is_some_and(|value| predicate.matches(value))
+    })
+}
+
+fn resolve_nbt_path<'a>(compound: &'a NbtCompound, path: &str) -> Option<&'a NbtValue> {
+    if let Some(value) = compound.get(path) {
+        return Some(value);
+    }
+    let mut parts = path.split('.');
+    let first = parts.next()?;
+    let mut value = compound.get(first)?;
+    for part in parts {
+        value = value.as_compound()?.get(part)?;
+    }
+    Some(value)
+}
+
 fn default_reason() -> String {
     DEFAULT_REASON.to_owned()
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BanRule {
     pub pattern: String,
     pub actions: BTreeSet<BanAction>,
@@ -196,6 +297,8 @@ pub struct BanRule {
     pub worlds: Option<Vec<String>>,
     #[serde(default = "default_reason")]
     pub reason: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub raw_components: BTreeMap<String, NbtPredicate>,
 }
 
 impl BanRule {
@@ -224,12 +327,25 @@ impl BanRule {
             actions,
             worlds: None,
             reason,
+            raw_components: BTreeMap::new(),
         })
     }
 
     #[must_use]
     pub fn with_worlds(mut self, worlds: Option<Vec<String>>) -> Self {
         self.worlds = normalize_worlds(worlds);
+        self
+    }
+
+    #[must_use]
+    pub fn with_raw_components(mut self, components: BTreeMap<String, NbtPredicate>) -> Self {
+        self.raw_components = components;
+        self
+    }
+
+    #[must_use]
+    pub fn with_raw_component(mut self, key: impl Into<String>, predicate: NbtPredicate) -> Self {
+        self.raw_components.insert(key.into(), predicate);
         self
     }
 
@@ -251,19 +367,21 @@ impl BanRule {
 
     #[must_use]
     pub fn matches(&self, item_id: &str, action: Option<BanAction>, world: Option<&str>) -> bool {
-        let item = normalize_item_ref(item_id);
-        let pattern = self.pattern.trim().to_ascii_lowercase();
-        self.matches_impl(&pattern, &item, action, world)
+        self.matches_context(item_id, action, world, None, None)
     }
 
     #[must_use]
-    fn matches_normalized(
+    pub fn matches_context(
         &self,
-        normalized_item: &str,
+        item_id: &str,
         action: Option<BanAction>,
         world: Option<&str>,
+        lookup: Option<&dyn RegistryLookup>,
+        raw_components: Option<&NbtCompound>,
     ) -> bool {
-        self.matches_impl(&self.pattern, normalized_item, action, world)
+        let item = normalize_item_ref(item_id);
+        let pattern = self.pattern.trim().to_ascii_lowercase();
+        self.matches_impl(&pattern, &item, action, world, lookup, raw_components)
     }
 
     #[must_use]
@@ -273,8 +391,18 @@ impl BanRule {
         item: &str,
         action: Option<BanAction>,
         world: Option<&str>,
+        lookup: Option<&dyn RegistryLookup>,
+        raw_components: Option<&NbtCompound>,
     ) -> bool {
-        if !pattern_matches_normalized(pattern, item) {
+        if !self.raw_components.is_empty() {
+            let Some(raw_components) = raw_components else {
+                return false;
+            };
+            if !compound_matches(&self.raw_components, raw_components) {
+                return false;
+            }
+        }
+        if !pattern_matches_normalized(pattern, item, lookup) {
             return false;
         }
         let action_ok = match action {
@@ -317,6 +445,7 @@ struct PersistedRules {
 #[derive(Debug, Default)]
 struct BanState {
     rules: BTreeMap<String, BanRule>,
+    violations: BTreeMap<String, u64>,
     dirty: bool,
     revision: u64,
 }
@@ -359,6 +488,7 @@ impl BanItemService {
         }
         let mut state = self.lock_state();
         state.rules = rules;
+        state.violations.clear();
         state.dirty = false;
         state.revision = state.revision.wrapping_add(1);
         Ok(())
@@ -499,22 +629,161 @@ impl BanItemService {
         action: Option<BanAction>,
         world: Option<&str>,
     ) -> Option<BanRule> {
+        self.find_match_with_context(item_id, None, action, world, None)
+    }
+
+    #[must_use]
+    pub fn find_match_item(
+        &self,
+        item: &ItemStack,
+        action: Option<BanAction>,
+        world: Option<&str>,
+        lookup: Option<&dyn RegistryLookup>,
+    ) -> Option<BanRule> {
+        self.find_match_with_context(
+            &item.material.to_string(),
+            Some(item.raw_components()),
+            action,
+            world,
+            lookup,
+        )
+    }
+
+    #[must_use]
+    pub fn find_match_with_context(
+        &self,
+        item_id: &str,
+        raw_components: Option<&NbtCompound>,
+        action: Option<BanAction>,
+        world: Option<&str>,
+        lookup: Option<&dyn RegistryLookup>,
+    ) -> Option<BanRule> {
         let item = normalize_item_ref(item_id);
         let state = self.lock_state();
         if let Some(rule) = state.rules.get(&item)
-            && rule.matches_normalized(&item, action, world)
+            && rule.matches_impl(&rule.pattern, &item, action, world, lookup, raw_components)
         {
             return Some(rule.clone());
         }
-        let mut found: Option<BanRule> = None;
-        for rule in state.rules.values() {
-            if rule.pattern.ends_with(":*") && rule.matches_normalized(&item, action, world) {
-                found = Some(rule.clone());
-                break;
-            }
-        }
-        found
+        state
+            .rules
+            .values()
+            .find(|rule| {
+                rule.pattern != item
+                    && rule.matches_impl(
+                        &rule.pattern,
+                        &item,
+                        action,
+                        world,
+                        lookup,
+                        raw_components,
+                    )
+            })
+            .cloned()
     }
+
+    pub fn record_violation(&self, pattern: &str) {
+        let mut state = self.lock_state();
+        *state.violations.entry(pattern.to_owned()).or_insert(0) += 1;
+        state.revision = state.revision.wrapping_add(1);
+    }
+
+    #[must_use]
+    pub fn violation_summary(&self) -> BTreeMap<String, u64> {
+        self.lock_state().violations.clone()
+    }
+
+    #[must_use]
+    pub fn total_violations(&self) -> u64 {
+        self.lock_state().violations.values().sum()
+    }
+
+    #[must_use]
+    pub fn panel_descriptor(&self) -> PanelDescriptor {
+        let state = self.lock_state();
+        let rules: Vec<BanRule> = state.rules.values().cloned().collect();
+        let total_violations: u64 = state.violations.values().sum();
+        let mut rows: Vec<Vec<String>> = rules
+            .iter()
+            .map(|rule| {
+                let worlds = match &rule.worlds {
+                    Some(list) if !list.is_empty() => list.join(","),
+                    _ => "all".to_owned(),
+                };
+                vec![
+                    rule.pattern.clone(),
+                    format_actions(&rule.actions),
+                    worlds,
+                    rule.raw_components.len().to_string(),
+                    state
+                        .violations
+                        .get(&rule.pattern)
+                        .copied()
+                        .unwrap_or(0)
+                        .to_string(),
+                    rule.reason.clone(),
+                ]
+            })
+            .collect();
+        if rows.is_empty() {
+            rows.push(vec![
+                "-".to_owned(),
+                "-".to_owned(),
+                "-".to_owned(),
+                "0".to_owned(),
+                "0".to_owned(),
+                "no ban rules configured".to_owned(),
+            ]);
+        }
+        let log_lines: Vec<String> = rules
+            .iter()
+            .map(|rule| {
+                format!(
+                    "{} violations={} actions={} components={}",
+                    rule.pattern,
+                    state.violations.get(&rule.pattern).copied().unwrap_or(0),
+                    format_actions(&rule.actions),
+                    rule.raw_components.len()
+                )
+            })
+            .collect();
+        let mut panel = PanelDescriptor::new(PANEL_ID, Component::text("Sunrise BanItem"))
+            .with_revision(state.revision)
+            .with_widget(PanelWidget::metric("rules", rules.len() as f64))
+            .with_widget(PanelWidget::metric("violations", total_violations as f64))
+            .with_widget(PanelWidget::new(Component::text(format!(
+                "active_rules={} total_violations={total_violations}",
+                rules.len()
+            ))))
+            .with_widget(PanelWidget::Table {
+                columns: vec![
+                    "pattern".to_owned(),
+                    "actions".to_owned(),
+                    "worlds".to_owned(),
+                    "components".to_owned(),
+                    "violations".to_owned(),
+                    "reason".to_owned(),
+                ],
+                rows,
+            })
+            .with_evidence(EvidenceRef::new("rules", RULES_FILE).with_label("Ban rules file"));
+        if !log_lines.is_empty() {
+            panel = panel.with_widget(PanelWidget::log(log_lines));
+        }
+        panel
+    }
+}
+
+/// Returns the exact slot capacity of an inventory kind, including modded custom sizes.
+#[must_use]
+pub fn inventory_size(kind: InventoryKind) -> usize {
+    kind.size()
+}
+
+/// Checks a raw slot index against the inventory kind without clamping it.
+#[must_use]
+pub fn inventory_slot_in_bounds(kind: InventoryKind, slot: i32) -> bool {
+    slot >= 0 && usize::try_from(slot).is_ok_and(|slot| slot < kind.size())
 }
 
 impl Default for BanItemService {
@@ -549,18 +818,69 @@ pub fn blocks_action(
     !player_bypasses(perms, player, &rule.pattern)
 }
 
-#[must_use]
-fn blocks_any_action(
+fn server_blocks_item_id(
     service: &BanItemService,
-    perms: &dyn PermissionProvider,
-    player: PlayerId,
+    server: &mut dyn ServerContext,
+    player: Option<PlayerId>,
     item_id: &str,
+    raw_components: Option<&NbtCompound>,
+    action: Option<BanAction>,
     world: Option<&str>,
 ) -> bool {
-    let Some(rule) = service.find_match(item_id, None, world) else {
+    let rule = {
+        let lookup: Option<&dyn RegistryLookup> = server.registry_lookup().map(|lookup| &*lookup);
+        service.find_match_with_context(item_id, raw_components, action, world, lookup)
+    };
+    let Some(rule) = rule else {
         return false;
     };
-    !player_bypasses(perms, player, &rule.pattern)
+    if let Some(player) = player
+        && player_bypasses(server.permissions(), player, &rule.pattern)
+    {
+        return false;
+    }
+    service.record_violation(&rule.pattern);
+    true
+}
+
+fn server_blocks_item(
+    service: &BanItemService,
+    server: &mut dyn ServerContext,
+    player: PlayerId,
+    item: &ItemStack,
+    action: Option<BanAction>,
+    world: Option<&str>,
+) -> bool {
+    let item_id = item.material.to_string();
+    server_blocks_item_id(
+        service,
+        server,
+        Some(player),
+        &item_id,
+        Some(item.raw_components()),
+        action,
+        world,
+    )
+}
+
+fn server_blocks_material(
+    service: &BanItemService,
+    server: &mut dyn ServerContext,
+    player: PlayerId,
+    material: &MaterialId,
+    action: BanAction,
+    world: Option<&str>,
+) -> bool {
+    let item_id = material.to_string();
+    server_blocks_item_id(
+        service,
+        server,
+        Some(player),
+        &item_id,
+        None,
+        Some(action),
+        world,
+    )
 }
 
 #[must_use]
@@ -586,6 +906,11 @@ impl SunriseBanitemPlugin {
     pub fn service(&self) -> Arc<BanItemService> {
         Arc::clone(&self.service)
     }
+
+    #[must_use]
+    pub fn panel_descriptor(&self) -> PanelDescriptor {
+        self.service.panel_descriptor()
+    }
 }
 
 impl Default for SunriseBanitemPlugin {
@@ -596,11 +921,11 @@ impl Default for SunriseBanitemPlugin {
 
 fn command_help() -> String {
     [
-        "Usage: /banitem <add|remove|list|check|reload> ...",
-        "  /banitem add <pattern> [actions] [reason...]",
-        "  /banitem remove <pattern>",
+        "Usage: /banitem <subcommand:subcommand> [arguments:arguments]",
+        "  /banitem add <pattern:pattern> [actions:actions] [reason:reason]",
+        "  /banitem remove <pattern:pattern>",
         "  /banitem list",
-        "  /banitem check <item_id> [action]",
+        "  /banitem check <item:item> [action:action]",
         "  /banitem reload",
     ]
     .join("\n")
@@ -642,7 +967,7 @@ fn run_banitem_command(
         "add" => {
             if tokens.len() < 2 {
                 return CommandResult::Usage(
-                    "/banitem add <pattern> [actions] [reason...]".to_owned(),
+                    "/banitem add <pattern:pattern> [actions:actions] [reason:reason]".to_owned(),
                 );
             }
             let pattern = tokens[1];
@@ -684,7 +1009,7 @@ fn run_banitem_command(
         }
         "remove" => {
             if tokens.len() != 2 {
-                return CommandResult::Usage("/banitem remove <pattern>".to_owned());
+                return CommandResult::Usage("/banitem remove <pattern:pattern>".to_owned());
             }
             let pattern = match validate_pattern(tokens[1]) {
                 Ok(pattern) => pattern,
@@ -725,7 +1050,9 @@ fn run_banitem_command(
         }
         "check" => {
             if tokens.len() < 2 || tokens.len() > 3 {
-                return CommandResult::Usage("/banitem check <item_id> [action]".to_owned());
+                return CommandResult::Usage(
+                    "/banitem check <item:item> [action:action]".to_owned(),
+                );
             }
             let item = normalize_item_ref(tokens[1]);
             let action = if let Some(token) = tokens.get(2) {
@@ -738,7 +1065,12 @@ fn run_banitem_command(
             } else {
                 None
             };
-            let message = match service.find_match(&item, action, None) {
+            let matched = {
+                let lookup: Option<&dyn RegistryLookup> =
+                    server.registry_lookup().map(|lookup| &*lookup);
+                service.find_match_with_context(&item, None, action, None, lookup)
+            };
+            let message = match matched {
                 Some(rule) => format!(
                     "Banned: {item} matches {} [{}] - {}",
                     rule.pattern,
@@ -801,12 +1133,11 @@ impl Plugin for SunriseBanitemPlugin {
                 if event.cancelled {
                     return;
                 }
-                let item = event.block.material.to_string();
-                if blocks_action(
+                if server_blocks_material(
                     &place_service,
-                    server.permissions(),
+                    server,
                     event.player,
-                    &item,
+                    &event.block.material,
                     BanAction::Place,
                     Some(event.world.as_str()),
                 ) {
@@ -823,12 +1154,11 @@ impl Plugin for SunriseBanitemPlugin {
                 if event.cancelled {
                     return;
                 }
-                let item = event.block.material.to_string();
-                if blocks_action(
+                if server_blocks_material(
                     &break_service,
-                    server.permissions(),
+                    server,
                     event.player,
-                    &item,
+                    &event.block.material,
                     BanAction::Break,
                     Some(event.world.as_str()),
                 ) {
@@ -846,30 +1176,29 @@ impl Plugin for SunriseBanitemPlugin {
                     return;
                 }
                 let mut blocked = false;
-                if let Some(item) = &event.item {
-                    let item_id = item.material.to_string();
-                    if blocks_action(
+                if let Some(item) = &event.item
+                    && server_blocks_item(
                         &interact_service,
-                        server.permissions(),
+                        server,
                         event.player,
-                        &item_id,
-                        BanAction::Use,
+                        item,
+                        Some(BanAction::Use),
                         Some(event.world.as_str()),
-                    ) {
-                        blocked = true;
-                    }
+                    )
+                {
+                    blocked = true;
                 }
                 if !blocked && let Some(pos) = event.clicked_block {
                     let mut block_material = None;
                     server.with_world(&event.world, &mut |world| {
-                        block_material = Some(world.get_block(pos).material.to_string());
+                        block_material = Some(world.get_block(pos).material);
                     });
-                    if let Some(block_id) = block_material
-                        && blocks_action(
+                    if let Some(material) = block_material
+                        && server_blocks_material(
                             &interact_service,
-                            server.permissions(),
+                            server,
                             event.player,
-                            &block_id,
+                            &material,
                             BanAction::Use,
                             Some(event.world.as_str()),
                         )
@@ -894,13 +1223,36 @@ impl Plugin for SunriseBanitemPlugin {
                 let Some(result) = &event.result else {
                     return;
                 };
-                let item = result.material.to_string();
-                if blocks_action(
+                if server_blocks_item(
                     &craft_service,
-                    server.permissions(),
+                    server,
                     event.player,
-                    &item,
-                    BanAction::Craft,
+                    result,
+                    Some(BanAction::Craft),
+                    None,
+                ) {
+                    event.set_cancelled(true);
+                }
+            },
+        );
+
+        let prepare_craft_service = Arc::clone(&self.service);
+        ctx.subscribe_cancellable::<PrepareItemCraftEvent>(
+            EventPriority::High,
+            false,
+            move |event, server| {
+                if event.cancelled {
+                    return;
+                }
+                let Some(result) = &event.result else {
+                    return;
+                };
+                if server_blocks_item(
+                    &prepare_craft_service,
+                    server,
+                    event.player,
+                    result,
+                    Some(BanAction::Craft),
                     None,
                 ) {
                     event.set_cancelled(true);
@@ -916,13 +1268,12 @@ impl Plugin for SunriseBanitemPlugin {
                 if event.cancelled {
                     return;
                 }
-                let item = event.item.material.to_string();
-                if blocks_action(
+                if server_blocks_item(
                     &drop_service,
-                    server.permissions(),
+                    server,
                     event.player,
-                    &item,
-                    BanAction::Drop,
+                    &event.item,
+                    Some(BanAction::Drop),
                     None,
                 ) {
                     event.set_cancelled(true);
@@ -941,13 +1292,12 @@ impl Plugin for SunriseBanitemPlugin {
                 let Some(player) = server.player_by_entity(event.entity_id) else {
                     return;
                 };
-                let item = event.item.material.to_string();
-                if blocks_action(
+                if server_blocks_item(
                     &pickup_service,
-                    server.permissions(),
+                    server,
                     player,
-                    &item,
-                    BanAction::Pickup,
+                    &event.item,
+                    Some(BanAction::Pickup),
                     None,
                 ) {
                     event.set_cancelled(true);
@@ -968,13 +1318,7 @@ impl Plugin for SunriseBanitemPlugin {
                     .iter()
                     .chain(event.cursor.iter())
                     .any(|item| {
-                        blocks_any_action(
-                            &click_service,
-                            server.permissions(),
-                            event.player,
-                            &item.material.to_string(),
-                            None,
-                        )
+                        server_blocks_item(&click_service, server, event.player, item, None, None)
                     });
                 if blocked {
                     event.set_cancelled(true);
@@ -986,12 +1330,20 @@ impl Plugin for SunriseBanitemPlugin {
         ctx.subscribe_cancellable::<InventoryMoveItemEvent>(
             EventPriority::High,
             false,
-            move |event, _server| {
+            move |event, server| {
                 if event.cancelled {
                     return;
                 }
-                let item = event.item.material.to_string();
-                if move_service.find_match(&item, None, None).is_some() {
+                let item_id = event.item.material.to_string();
+                if server_blocks_item_id(
+                    &move_service,
+                    server,
+                    None,
+                    &item_id,
+                    Some(event.item.raw_components()),
+                    None,
+                    Some(event.world.as_str()),
+                ) {
                     event.set_cancelled(true);
                 }
             },
@@ -1001,15 +1353,20 @@ impl Plugin for SunriseBanitemPlugin {
         ctx.subscribe_cancellable::<BlockDispenseEvent>(
             EventPriority::High,
             false,
-            move |event, _server| {
+            move |event, server| {
                 if event.cancelled {
                     return;
                 }
-                let item = event.item.material.to_string();
-                if dispense_service
-                    .find_match(&item, None, Some(event.world.as_str()))
-                    .is_some()
-                {
+                let item_id = event.item.material.to_string();
+                if server_blocks_item_id(
+                    &dispense_service,
+                    server,
+                    None,
+                    &item_id,
+                    Some(event.item.raw_components()),
+                    None,
+                    Some(event.world.as_str()),
+                ) {
                     event.set_cancelled(true);
                 }
             },
@@ -1019,14 +1376,21 @@ impl Plugin for SunriseBanitemPlugin {
         ctx.subscribe_cancellable::<FurnaceSmeltEvent>(
             EventPriority::High,
             false,
-            move |event, _server| {
+            move |event, server| {
                 if event.cancelled {
                     return;
                 }
                 let blocked = [&event.source, &event.result].iter().any(|item| {
-                    smelt_service
-                        .find_match(&item.material.to_string(), None, None)
-                        .is_some()
+                    let item_id = item.material.to_string();
+                    server_blocks_item_id(
+                        &smelt_service,
+                        server,
+                        None,
+                        &item_id,
+                        Some(item.raw_components()),
+                        None,
+                        Some(event.world.as_str()),
+                    )
                 });
                 if blocked {
                     event.set_cancelled(true);
@@ -1039,7 +1403,7 @@ impl Plugin for SunriseBanitemPlugin {
                 .alias(COMMAND_ALIAS)
                 .permission(ADMIN_PERMISSION)
                 .description("Manage the crash/dupe item and block banlist")
-                .usage("/banitem <add|remove|list|check|reload> ...")
+                .usage("/banitem <subcommand:subcommand> [arguments:arguments]")
                 .arg(ArgSpec::optional("arguments").with_type(ArgumentType::GreedyString)),
             Box::new(run_banitem_command),
         )?;
@@ -1291,5 +1655,266 @@ mod tests {
         assert_eq!(manager.state(PLUGIN_NAME), Some(&PluginState::Enabled));
         assert!(manager.disable_plugin(PLUGIN_NAME, &mut host).is_ok());
         assert_eq!(manager.state(PLUGIN_NAME), Some(&PluginState::Disabled));
+    }
+
+    struct TagLookup {
+        tags: Vec<(MaterialId, NamespacedKey)>,
+    }
+
+    impl RegistryLookup for TagLookup {
+        fn item_in_tag(&self, item: &MaterialId, tag: &NamespacedKey) -> bool {
+            self.tags
+                .iter()
+                .any(|(material, key)| material == item && key == tag)
+        }
+
+        fn item_tags(&self, item: &MaterialId) -> Vec<NamespacedKey> {
+            self.tags
+                .iter()
+                .filter(|(material, _)| material == item)
+                .map(|(_, key)| key.clone())
+                .collect()
+        }
+
+        fn block_in_tag(&self, _block: &MaterialId, _tag: &NamespacedKey) -> bool {
+            false
+        }
+
+        fn block_tags(&self, _block: &MaterialId) -> Vec<NamespacedKey> {
+            Vec::new()
+        }
+
+        fn entity_type_in_tag(&self, _entity_type: &NamespacedKey, _tag: &NamespacedKey) -> bool {
+            false
+        }
+
+        fn entity_type_tags(&self, _entity_type: &NamespacedKey) -> Vec<NamespacedKey> {
+            Vec::new()
+        }
+
+        fn entity_type_category(
+            &self,
+            _entity_type: &NamespacedKey,
+        ) -> Option<sunrise_plugin_sdk::tags::MobCategory> {
+            None
+        }
+    }
+
+    #[test]
+    fn tag_patterns_validate_and_match_through_registry_lookup() {
+        assert_eq!(
+            validate_pattern("#GregTech:Ores"),
+            Ok("#gregtech:ores".to_owned())
+        );
+        assert_eq!(
+            validate_pattern("#gregtech:*"),
+            Ok("#gregtech:*".to_owned())
+        );
+        assert!(validate_pattern("#gregtech").is_err());
+        assert!(validate_pattern("#").is_err());
+        assert!(validate_pattern("#gregtech:").is_err());
+
+        let material = match MaterialId::parse("gregtech:hv_macerator") {
+            Ok(material) => material,
+            Err(err) => panic!("valid material rejected: {err}"),
+        };
+        let tag = match NamespacedKey::parse("gregtech:ores") {
+            Ok(tag) => tag,
+            Err(err) => panic!("valid tag rejected: {err}"),
+        };
+        let lookup = TagLookup {
+            tags: vec![(material, tag)],
+        };
+        let rule = match BanRule::new("#gregtech:ores", actions("place"), "tag rule") {
+            Ok(rule) => rule,
+            Err(err) => panic!("valid tag rule rejected: {err}"),
+        };
+        assert!(rule.matches_context(
+            "gregtech:hv_macerator",
+            Some(BanAction::Place),
+            None,
+            Some(&lookup),
+            None
+        ));
+        assert!(!rule.matches_context(
+            "gregtech:hv_macerator",
+            Some(BanAction::Place),
+            None,
+            None,
+            None
+        ));
+        assert!(!rule.matches_context(
+            "minecraft:stone",
+            Some(BanAction::Place),
+            None,
+            Some(&lookup),
+            None
+        ));
+
+        let wildcard = match BanRule::new("#gregtech:*", actions("break"), "tag wildcard") {
+            Ok(rule) => rule,
+            Err(err) => panic!("valid tag wildcard rejected: {err}"),
+        };
+        assert!(wildcard.matches_context(
+            "gregtech:hv_macerator",
+            Some(BanAction::Break),
+            None,
+            Some(&lookup),
+            None
+        ));
+
+        let service = BanItemService::new();
+        let _ = service.add_rule(rule);
+        assert!(
+            service
+                .find_match_with_context(
+                    "gregtech:hv_macerator",
+                    None,
+                    Some(BanAction::Place),
+                    None,
+                    Some(&lookup)
+                )
+                .is_some()
+        );
+        assert!(
+            service
+                .find_match_with_context(
+                    "gregtech:hv_macerator",
+                    None,
+                    Some(BanAction::Place),
+                    None,
+                    None
+                )
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn raw_component_predicates_match_nbt_and_round_trip_json() {
+        let mut nested = NbtCompound::new();
+        nested.insert("tier", NbtValue::Int(4));
+        nested.insert("explosive", NbtValue::Byte(1));
+        let mut raw = NbtCompound::new();
+        raw.insert("gregtech:data", NbtValue::Compound(nested));
+        raw.insert("custom:flag", NbtValue::String("crash".to_owned()));
+        let stack = match ItemStack::new(
+            MaterialId::parse("gregtech:hv_macerator").unwrap_or(MaterialId::STONE),
+            1,
+        ) {
+            Ok(stack) => stack.with_raw_components(raw.clone()),
+            Err(err) => panic!("valid stack rejected: {err}"),
+        };
+
+        let mut predicate = BTreeMap::new();
+        predicate.insert("tier".to_owned(), NbtPredicate::Int(4));
+        predicate.insert("explosive".to_owned(), NbtPredicate::Bool(true));
+        let rule = match BanRule::new("gregtech:hv_macerator", actions("all"), "nbt rule") {
+            Ok(rule) => rule
+                .with_raw_component("gregtech:data", NbtPredicate::Compound(predicate))
+                .with_raw_component("custom:flag", NbtPredicate::String("crash".to_owned()))
+                .with_raw_component("gregtech:data.tier", NbtPredicate::Int(4)),
+            Err(err) => panic!("valid rule rejected: {err}"),
+        };
+        let service = BanItemService::new();
+        let _ = service.add_rule(rule.clone());
+        assert!(service.find_match_item(&stack, None, None, None).is_some());
+        assert!(
+            service
+                .find_match("gregtech:hv_macerator", None, None)
+                .is_none()
+        );
+
+        let unmatched = match ItemStack::new(
+            MaterialId::parse("gregtech:hv_macerator").unwrap_or(MaterialId::STONE),
+            1,
+        ) {
+            Ok(stack) => stack,
+            Err(err) => panic!("valid stack rejected: {err}"),
+        };
+        assert!(
+            service
+                .find_match_item(&unmatched, None, None, None)
+                .is_none()
+        );
+
+        let serialized = match serde_json::to_string(&rule) {
+            Ok(serialized) => serialized,
+            Err(err) => panic!("rule serialization failed: {err}"),
+        };
+        let restored: BanRule = match serde_json::from_str(&serialized) {
+            Ok(restored) => restored,
+            Err(err) => panic!("rule deserialization failed: {err}"),
+        };
+        assert_eq!(restored.raw_components, rule.raw_components);
+    }
+
+    #[test]
+    fn custom_inventory_kinds_keep_exact_size_without_clamping() {
+        assert_eq!(inventory_size(InventoryKind::Custom { size: 0 }), 0);
+        assert_eq!(inventory_size(InventoryKind::Custom { size: 12 }), 12);
+        assert_eq!(inventory_size(InventoryKind::Custom { size: 500 }), 500);
+        assert!(inventory_slot_in_bounds(
+            InventoryKind::Custom { size: 12 },
+            11
+        ));
+        assert!(!inventory_slot_in_bounds(
+            InventoryKind::Custom { size: 12 },
+            12
+        ));
+        assert!(!inventory_slot_in_bounds(
+            InventoryKind::Custom { size: 12 },
+            -1
+        ));
+    }
+
+    #[test]
+    fn panel_descriptor_summarizes_rules_and_violations() {
+        let service = BanItemService::new();
+        let rule = match BanRule::new("gregtech:hv_macerator", actions("place"), "lag") {
+            Ok(rule) => rule,
+            Err(err) => panic!("valid rule rejected: {err}"),
+        };
+        let _ = service.add_rule(rule);
+        service.record_violation("gregtech:hv_macerator");
+        service.record_violation("gregtech:hv_macerator");
+        assert_eq!(
+            service
+                .violation_summary()
+                .get("gregtech:hv_macerator")
+                .copied(),
+            Some(2)
+        );
+        assert_eq!(service.total_violations(), 2);
+
+        let panel = service.panel_descriptor();
+        assert_eq!(panel.id, PANEL_ID);
+        assert!(panel.revision > 0);
+        assert!(panel.widgets.iter().any(|widget| matches!(
+            widget,
+            PanelWidget::Metric { label, value, .. }
+                if label == "rules" && *value == 1.0
+        )));
+        assert!(panel.widgets.iter().any(|widget| matches!(
+            widget,
+            PanelWidget::Metric { label, value, .. }
+                if label == "violations" && *value == 2.0
+        )));
+        assert!(panel.widgets.iter().any(|widget| matches!(
+            widget,
+            PanelWidget::Table { rows, .. }
+                if rows.iter().any(|row| row.iter().any(|cell| cell == "gregtech:hv_macerator"))
+        )));
+        assert!(
+            panel
+                .widgets
+                .iter()
+                .any(|widget| matches!(widget, PanelWidget::Log { .. }))
+        );
+        assert!(
+            panel
+                .evidence
+                .iter()
+                .any(|evidence| evidence.id == RULES_FILE)
+        );
     }
 }

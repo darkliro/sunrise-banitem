@@ -3,10 +3,11 @@
 use std::sync::Arc;
 
 use sunrise_banitem::{
-    ADMIN_PERMISSION, BYPASS_PERMISSION, BanAction, BanItemService, BanRule, PLUGIN_NAME,
-    RULES_FILE, SunriseBanitemPlugin,
+    ADMIN_PERMISSION, BYPASS_PERMISSION, BanAction, BanItemService, BanRule, NbtPredicate,
+    PANEL_ID, PLUGIN_NAME, RULES_FILE, SunriseBanitemPlugin, inventory_size,
 };
 use sunrise_plugin_sdk::actor::{CommandActor, VecMessageSink};
+use sunrise_plugin_sdk::admin_panel::PanelWidget;
 use sunrise_plugin_sdk::config::ConfigStore;
 use sunrise_plugin_sdk::entity::{EntityId, EquipmentSlot};
 use sunrise_plugin_sdk::event::{Cancellable, dispatch_event, dispatch_event_observe};
@@ -14,6 +15,7 @@ use sunrise_plugin_sdk::events::block::{BlockBreakEvent, BlockDispenseEvent, Blo
 use sunrise_plugin_sdk::events::entity::EntityPickupItemEvent;
 use sunrise_plugin_sdk::events::inventory::{
     CraftItemEvent, FurnaceSmeltEvent, InventoryClickEvent, InventoryMoveItemEvent,
+    PrepareItemCraftEvent,
 };
 use sunrise_plugin_sdk::events::player::{
     EventResult, InteractAction, PlayerDropItemEvent, PlayerInteractEvent, PlayerQuitEvent,
@@ -23,6 +25,7 @@ use sunrise_plugin_sdk::inventory::{ClickType, InventoryAction, InventoryKind};
 use sunrise_plugin_sdk::item::{ItemStack, MaterialId};
 use sunrise_plugin_sdk::live_host::LiveServerHost;
 use sunrise_plugin_sdk::manager::{PluginManager, PluginState};
+use sunrise_plugin_sdk::nbt::{NbtCompound, NbtValue};
 use sunrise_plugin_sdk::pdc::NamespacedKey;
 use sunrise_plugin_sdk::permission::{MapPermissionProvider, Tristate};
 use sunrise_plugin_sdk::plugin::CommandResult;
@@ -122,6 +125,16 @@ fn craft_event(player: PlayerId, result: &str) -> CraftItemEvent {
     }
 }
 
+fn prepare_craft_event(player: PlayerId, result: &str) -> PrepareItemCraftEvent {
+    PrepareItemCraftEvent {
+        player,
+        recipe_key: Some(ok(NamespacedKey::minecraft("test_recipe"))),
+        result: Some(stack(result, 1)),
+        is_repair: false,
+        cancelled: false,
+    }
+}
+
 fn drop_event(player: PlayerId, item: &str) -> PlayerDropItemEvent {
     PlayerDropItemEvent {
         player,
@@ -145,10 +158,19 @@ fn click_event(
     current: Option<&str>,
     cursor: Option<&str>,
 ) -> InventoryClickEvent {
+    click_event_with_kind(player, InventoryKind::Chest(27), current, cursor)
+}
+
+fn click_event_with_kind(
+    player: PlayerId,
+    kind: InventoryKind,
+    current: Option<&str>,
+    cursor: Option<&str>,
+) -> InventoryClickEvent {
     InventoryClickEvent {
         player,
         inventory_id: InventoryId::new(9),
-        inventory_kind: InventoryKind::Chest(27),
+        inventory_kind: kind,
         holder: None,
         title: None,
         clicked_section: None,
@@ -163,10 +185,30 @@ fn click_event(
     }
 }
 
-fn move_item_event(item: &str) -> InventoryMoveItemEvent {
+fn move_item_event(world: &WorldId, item: &str) -> InventoryMoveItemEvent {
     InventoryMoveItemEvent {
+        world: world.clone(),
         source_kind: InventoryKind::Chest(27),
         destination_kind: InventoryKind::Hopper,
+        item: stack(item, 1),
+        source_holder: None,
+        destination_holder: None,
+        source_slot: Some(0),
+        destination_slot: Some(0),
+        cancelled: false,
+    }
+}
+
+fn move_item_event_with_kinds(
+    world: &WorldId,
+    source_kind: InventoryKind,
+    destination_kind: InventoryKind,
+    item: &str,
+) -> InventoryMoveItemEvent {
+    InventoryMoveItemEvent {
+        world: world.clone(),
+        source_kind,
+        destination_kind,
         item: stack(item, 1),
         source_holder: None,
         destination_holder: None,
@@ -186,8 +228,9 @@ fn dispense_event(world: &WorldId, item: &str) -> BlockDispenseEvent {
     }
 }
 
-fn smelt_event(source: &str, result: &str) -> FurnaceSmeltEvent {
+fn smelt_event(world: &WorldId, source: &str, result: &str) -> FurnaceSmeltEvent {
     FurnaceSmeltEvent {
+        world: world.clone(),
         block: BlockPos::new(2, 64, 2),
         source: stack(source, 1),
         result: stack(result, 1),
@@ -253,6 +296,13 @@ fn lifecycle_registers_command_service_and_all_event_listeners() {
             .host
             .event_bus()
             .listener_count_for::<CraftItemEvent>(),
+        1
+    );
+    assert_eq!(
+        booted
+            .host
+            .event_bus()
+            .listener_count_for::<PrepareItemCraftEvent>(),
         1
     );
     assert_eq!(
@@ -404,6 +454,14 @@ fn event_guards_block_actions_and_respect_bypasses() {
     ok(dispatch_event(&mut booted.host, &mut craft_ok));
     assert!(!craft_ok.cancelled);
 
+    let mut prepare_craft = prepare_craft_event(blocked_player, "gregtech:hv_macerator");
+    ok(dispatch_event(&mut booted.host, &mut prepare_craft));
+    assert!(prepare_craft.cancelled);
+
+    let mut prepare_craft_ok = prepare_craft_event(blocked_player, "gregtech:circuit");
+    ok(dispatch_event(&mut booted.host, &mut prepare_craft_ok));
+    assert!(!prepare_craft_ok.cancelled);
+
     let mut drop = drop_event(blocked_player, "gregtech:hv_macerator");
     ok(dispatch_event(&mut booted.host, &mut drop));
     assert!(drop.cancelled);
@@ -548,11 +606,11 @@ fn inventory_dispense_and_smelt_guards_block_banned_items() {
     ok(dispatch_event(&mut booted.host, &mut click_ok));
     assert!(!click_ok.cancelled);
 
-    let mut move_blocked = move_item_event("gregtech:hv_macerator");
+    let mut move_blocked = move_item_event(&world, "gregtech:hv_macerator");
     ok(dispatch_event(&mut booted.host, &mut move_blocked));
     assert!(move_blocked.cancelled);
 
-    let mut move_ok = move_item_event("minecraft:stone");
+    let mut move_ok = move_item_event(&world, "minecraft:stone");
     ok(dispatch_event(&mut booted.host, &mut move_ok));
     assert!(!move_ok.cancelled);
 
@@ -564,15 +622,17 @@ fn inventory_dispense_and_smelt_guards_block_banned_items() {
     ok(dispatch_event(&mut booted.host, &mut dispense_ok));
     assert!(!dispense_ok.cancelled);
 
-    let mut smelt_result_blocked = smelt_event("minecraft:raw_iron", "gregtech:hv_macerator");
+    let mut smelt_result_blocked =
+        smelt_event(&world, "minecraft:raw_iron", "gregtech:hv_macerator");
     ok(dispatch_event(&mut booted.host, &mut smelt_result_blocked));
     assert!(smelt_result_blocked.cancelled);
 
-    let mut smelt_source_blocked = smelt_event("gregtech:hv_macerator", "minecraft:iron_ingot");
+    let mut smelt_source_blocked =
+        smelt_event(&world, "gregtech:hv_macerator", "minecraft:iron_ingot");
     ok(dispatch_event(&mut booted.host, &mut smelt_source_blocked));
     assert!(smelt_source_blocked.cancelled);
 
-    let mut smelt_ok = smelt_event("minecraft:raw_iron", "minecraft:iron_ingot");
+    let mut smelt_ok = smelt_event(&world, "minecraft:raw_iron", "minecraft:iron_ingot");
     ok(dispatch_event(&mut booted.host, &mut smelt_ok));
     assert!(!smelt_ok.cancelled);
 
@@ -613,6 +673,100 @@ fn world_scoped_rules_do_not_block_world_less_events() {
     let mut place_nether = place_event(&nether, player, "gregtech:hv_macerator");
     ok(dispatch_event(&mut booted.host, &mut place_nether));
     assert!(place_nether.cancelled);
+
+    ok(booted.manager.disable_all(&mut booted.host));
+}
+
+fn stack_with_raw(id: &str, raw_components: NbtCompound) -> ItemStack {
+    stack(id, 1).with_raw_components(raw_components)
+}
+
+#[test]
+fn custom_inventory_containers_are_guarded_without_clamping() {
+    let player = PlayerId::new(31);
+    let mut booted = boot(MapPermissionProvider::new());
+    let world = ok(WorldId::new("overworld"));
+    let (result, _) = dispatch(
+        &mut booted.host,
+        &CommandActor::console(),
+        "/banitem add gregtech:* all crash",
+    );
+    assert!(matches!(result, Ok(CommandResult::Ok(Some(_)))));
+    assert_eq!(inventory_size(InventoryKind::Custom { size: 500 }), 500);
+
+    let custom_click = click_event_with_kind(
+        player,
+        InventoryKind::Custom { size: 45 },
+        Some("gregtech:hv_macerator"),
+        None,
+    );
+    let mut custom_click = custom_click;
+    ok(dispatch_event(&mut booted.host, &mut custom_click));
+    assert!(custom_click.cancelled);
+
+    let mut custom_move = move_item_event_with_kinds(
+        &world,
+        InventoryKind::Custom { size: 500 },
+        InventoryKind::Custom { size: 12 },
+        "gregtech:hv_macerator",
+    );
+    ok(dispatch_event(&mut booted.host, &mut custom_move));
+    assert!(custom_move.cancelled);
+
+    let mut custom_move_ok = move_item_event_with_kinds(
+        &world,
+        InventoryKind::Custom { size: 500 },
+        InventoryKind::Custom { size: 12 },
+        "minecraft:stone",
+    );
+    ok(dispatch_event(&mut booted.host, &mut custom_move_ok));
+    assert!(!custom_move_ok.cancelled);
+
+    let panel = booted.service.panel_descriptor();
+    assert_eq!(panel.id, PANEL_ID);
+    assert!(panel.widgets.iter().any(|widget| matches!(
+        widget,
+        PanelWidget::Metric { label, value, .. } if label == "violations" && *value >= 2.0
+    )));
+
+    ok(booted.manager.disable_all(&mut booted.host));
+}
+
+#[test]
+fn raw_component_predicate_guards_matching_item_stacks() {
+    let player = PlayerId::new(32);
+    let mut booted = boot(MapPermissionProvider::new());
+    let rule = ok(BanRule::new(
+        "gregtech:unstable_ingot",
+        ok(sunrise_banitem::parse_action_set("drop")),
+        "nbt",
+    ))
+    .with_raw_component("custom:charge", NbtPredicate::Int(7));
+    let _ = booted.service.add_rule(rule);
+
+    let mut raw = NbtCompound::new();
+    raw.insert("custom:charge", NbtValue::Int(7));
+    let mut matching = PlayerDropItemEvent {
+        player,
+        item: stack_with_raw("gregtech:unstable_ingot", raw),
+        cancelled: false,
+    };
+    ok(dispatch_event(&mut booted.host, &mut matching));
+    assert!(matching.cancelled);
+
+    let mut wrong_raw = NbtCompound::new();
+    wrong_raw.insert("custom:charge", NbtValue::Int(8));
+    let mut mismatched = PlayerDropItemEvent {
+        player,
+        item: stack_with_raw("gregtech:unstable_ingot", wrong_raw),
+        cancelled: false,
+    };
+    ok(dispatch_event(&mut booted.host, &mut mismatched));
+    assert!(!mismatched.cancelled);
+
+    let mut plain = drop_event(player, "gregtech:unstable_ingot");
+    ok(dispatch_event(&mut booted.host, &mut plain));
+    assert!(!plain.cancelled);
 
     ok(booted.manager.disable_all(&mut booted.host));
 }

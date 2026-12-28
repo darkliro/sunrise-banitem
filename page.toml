@@ -5,21 +5,24 @@ Blocks crash items, dupe items and dangerous blocks on modded Sunrise servers.
 
 ## Features
 
-- Ban rules match exact namespaced IDs (`gregtech:hv_macerator`) or namespace wildcards (`gregtech:*`)
-- Per-action guards for `use`, `place`, `break`, `craft`, `pickup`, `drop` and `all`, plus inventory click/move, block dispense and furnace smelt guards
+- Ban rules match exact namespaced IDs (`gregtech:hv_macerator`), namespace wildcards (`gregtech:*`), and registry tags (`#gregtech:ores`) via `RegistryLookup`
+- Optional raw NBT component predicates match `ItemStack.raw_components`
+- Per-action guards for `use`, `place`, `break`, `craft`, `pickup`, `drop` and `all`, plus inventory click/move, prepare-craft, block dispense and furnace smelt guards
+- Handles modded `InventoryKind::Custom { size }` containers without clamping
 - Optional per-world restriction in persisted rules
 - Bypass permissions: `sunrise.banitem.bypass` and `sunrise.banitem.bypass.<pattern>`
 - Rules persisted atomically through `ConfigStore` and exposed via `BanItemService`
+- Admin console `PanelDescriptor` summarizing rules and violations
 - Hot-reloadable rules
 
 ## Commands
 
 Requires `sunrise.banitem.admin`; alias `/bi`
 
-- `/banitem add <pattern> [actions] [reason...]`
-- `/banitem remove <pattern>`
+- `/banitem add <pattern:pattern> [actions:actions] [reason:reason]`
+- `/banitem remove <pattern:pattern>`
 - `/banitem list`
-- `/banitem check <item_id> [action]`
+- `/banitem check <item:item> [action:action]`
 - `/banitem reload`
 
 ## Requirements
