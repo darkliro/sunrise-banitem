@@ -1,9 +1,13 @@
 #![forbid(unsafe_code)]
 //! sunrise-banitem - hot-reloadable crash/dupe item and block banlist for modded Sunrise servers.
 
+pub mod storage;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use sunrise_plugin_sdk::actor::MessageSink;
@@ -32,6 +36,8 @@ use sunrise_plugin_sdk::plugin::{ApiVersion, CommandResult, PluginMeta};
 use sunrise_plugin_sdk::server::ServerContext;
 use sunrise_plugin_sdk::tags::RegistryLookup;
 
+use crate::storage::{atomic_write, confined_read_path, confined_write_path};
+
 pub const PLUGIN_NAME: &str = "sunrise-banitem";
 pub const COMMAND_NAME: &str = "banitem";
 pub const COMMAND_ALIAS: &str = "bi";
@@ -39,8 +45,19 @@ pub const PANEL_ID: &str = "sunrise-banitem";
 pub const ADMIN_PERMISSION: &str = "sunrise.banitem.admin";
 pub const BYPASS_PERMISSION: &str = "sunrise.banitem.bypass";
 pub const RULES_FILE: &str = "banitem.json";
+pub const LOG_FILE: &str = "banitem-log.json";
 const RULES_VERSION: u32 = 1;
+const LOG_VERSION: u32 = 1;
+const LOG_LIMIT: usize = 500;
+const LOG_FLUSH_INTERVAL: u64 = 25;
 const DEFAULT_REASON: &str = "Banned by server";
+
+fn current_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -442,16 +459,49 @@ struct PersistedRules {
     rules: Vec<BanRule>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BanLogEntry {
+    pub timestamp_ms: u64,
+    pub kind: String,
+    pub pattern: String,
+    #[serde(default)]
+    pub item_id: Option<String>,
+    #[serde(default)]
+    pub action: Option<String>,
+    #[serde(default)]
+    pub world: Option<String>,
+    #[serde(default)]
+    pub player: Option<u128>,
+    #[serde(default)]
+    pub player_name: Option<String>,
+    #[serde(default)]
+    pub detail: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct StoredLog {
+    #[serde(default)]
+    version: u32,
+    #[serde(default)]
+    violations: BTreeMap<String, u64>,
+    #[serde(default)]
+    entries: Vec<BanLogEntry>,
+}
+
 #[derive(Debug, Default)]
 struct BanState {
     rules: BTreeMap<String, BanRule>,
     violations: BTreeMap<String, u64>,
+    log: Vec<BanLogEntry>,
+    log_appends: u64,
     dirty: bool,
     revision: u64,
 }
 
 pub struct BanItemService {
     state: Mutex<BanState>,
+    data_dir: Mutex<Option<PathBuf>>,
+    write_lock: Arc<Mutex<()>>,
 }
 
 impl BanItemService {
@@ -459,6 +509,8 @@ impl BanItemService {
     pub fn new() -> Self {
         Self {
             state: Mutex::new(BanState::default()),
+            data_dir: Mutex::new(None),
+            write_lock: Arc::new(Mutex::new(())),
         }
     }
 
@@ -467,6 +519,96 @@ impl BanItemService {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         }
+    }
+
+    /// Sets the confined plugin data directory used for persistent violation logs.
+    pub fn set_data_dir(&self, dir: PathBuf) {
+        *self.data_dir.lock().unwrap_or_else(PoisonError::into_inner) = Some(dir);
+    }
+
+    fn log_snapshot(&self) -> Option<(PathBuf, StoredLog)> {
+        let dir = self
+            .data_dir
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()?;
+        let state = self.lock_state();
+        Some((
+            dir,
+            StoredLog {
+                version: LOG_VERSION,
+                violations: state.violations.clone(),
+                entries: state.log.clone(),
+            },
+        ))
+    }
+
+    /// Restores persisted violation counters and the bounded audit log after restart.
+    pub fn load_log(&self) -> Result<bool, String> {
+        let Some(dir) = self
+            .data_dir
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+        else {
+            return Ok(false);
+        };
+        let path = confined_read_path(&dir, Path::new(LOG_FILE))
+            .map_err(|err| format!("resolve {LOG_FILE}: {err}"))?;
+        if !path.exists() {
+            return Ok(false);
+        }
+        let bytes =
+            std::fs::read(&path).map_err(|err| format!("read {}: {err}", path.display()))?;
+        let stored: StoredLog =
+            serde_json::from_slice(&bytes).map_err(|err| format!("parse {LOG_FILE}: {err}"))?;
+        if stored.version != LOG_VERSION {
+            return Err(format!(
+                "unsupported {LOG_FILE} version {} (expected {LOG_VERSION})",
+                stored.version
+            ));
+        }
+        let mut state = self.lock_state();
+        state.violations = stored.violations;
+        state.log = stored
+            .entries
+            .into_iter()
+            .rev()
+            .take(LOG_LIMIT)
+            .rev()
+            .collect();
+        state.revision = state.revision.wrapping_add(1);
+        Ok(true)
+    }
+
+    /// Atomically persists violation counters and audit log without holding the state mutex.
+    pub fn persist_log(&self) -> Result<(), String> {
+        let Some((dir, stored)) = self.log_snapshot() else {
+            return Ok(());
+        };
+        let _guard = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        write_log(&dir, &stored)
+    }
+
+    /// Persists the audit log on a background thread off the tick/event path.
+    pub fn persist_log_async(&self) {
+        let Some((dir, stored)) = self.log_snapshot() else {
+            return;
+        };
+        let write_lock = Arc::clone(&self.write_lock);
+        std::thread::spawn(move || {
+            let _guard = write_lock.lock().unwrap_or_else(PoisonError::into_inner);
+            let _ = write_log(&dir, &stored);
+        });
+    }
+
+    /// Returns a snapshot of the bounded audit log.
+    #[must_use]
+    pub fn log_entries(&self) -> Vec<BanLogEntry> {
+        self.lock_state().log.clone()
     }
 
     pub fn load_from(&self, contents: Option<&str>) -> SdkResult<()> {
@@ -683,9 +825,71 @@ impl BanItemService {
     }
 
     pub fn record_violation(&self, pattern: &str) {
+        self.record_violation_context(pattern, None, None, None, None, None);
+    }
+
+    /// Records a violation with the event context and schedules a throttled log flush.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_violation_context(
+        &self,
+        pattern: &str,
+        item_id: Option<&str>,
+        action: Option<&str>,
+        world: Option<&str>,
+        player: Option<u128>,
+        player_name: Option<&str>,
+    ) {
+        let flush = {
+            let mut state = self.lock_state();
+            *state.violations.entry(pattern.to_owned()).or_insert(0) += 1;
+            push_log_entry(
+                &mut state,
+                BanLogEntry {
+                    timestamp_ms: current_millis(),
+                    kind: "violation".to_owned(),
+                    pattern: pattern.to_owned(),
+                    item_id: item_id.map(str::to_owned),
+                    action: action.map(str::to_owned),
+                    world: world.map(str::to_owned),
+                    player,
+                    player_name: player_name.map(str::to_owned),
+                    detail: String::new(),
+                },
+            );
+            state.log_appends = state.log_appends.saturating_add(1);
+            state.log_appends.is_multiple_of(LOG_FLUSH_INTERVAL)
+        };
+        if flush {
+            self.persist_log_async();
+        }
+    }
+
+    /// Records a banned item removed by the inventory scan.
+    pub fn record_scan_removal(
+        &self,
+        pattern: &str,
+        item_id: &str,
+        world: &str,
+        player: u128,
+        player_name: &str,
+        detail: &str,
+    ) {
         let mut state = self.lock_state();
         *state.violations.entry(pattern.to_owned()).or_insert(0) += 1;
-        state.revision = state.revision.wrapping_add(1);
+        push_log_entry(
+            &mut state,
+            BanLogEntry {
+                timestamp_ms: current_millis(),
+                kind: "scan".to_owned(),
+                pattern: pattern.to_owned(),
+                item_id: Some(item_id.to_owned()),
+                action: Some("scan".to_owned()),
+                world: Some(world.to_owned()),
+                player: Some(player),
+                player_name: Some(player_name.to_owned()),
+                detail: detail.to_owned(),
+            },
+        );
     }
 
     #[must_use]
@@ -735,7 +939,7 @@ impl BanItemService {
                 "no ban rules configured".to_owned(),
             ]);
         }
-        let log_lines: Vec<String> = rules
+        let mut log_lines: Vec<String> = rules
             .iter()
             .map(|rule| {
                 format!(
@@ -747,10 +951,26 @@ impl BanItemService {
                 )
             })
             .collect();
+        let start = state.log.len().saturating_sub(10);
+        for entry in &state.log[start..] {
+            log_lines.push(format!(
+                "{} {} {}{} ({})",
+                entry.timestamp_ms,
+                entry.kind,
+                entry.pattern,
+                entry
+                    .player_name
+                    .as_ref()
+                    .map(|name| format!(" by {name}"))
+                    .unwrap_or_default(),
+                entry.world.as_deref().unwrap_or("-")
+            ));
+        }
         let mut panel = PanelDescriptor::new(PANEL_ID, Component::text("Sunrise BanItem"))
             .with_revision(state.revision)
             .with_widget(PanelWidget::metric("rules", rules.len() as f64))
             .with_widget(PanelWidget::metric("violations", total_violations as f64))
+            .with_widget(PanelWidget::metric("log_entries", state.log.len() as f64))
             .with_widget(PanelWidget::new(Component::text(format!(
                 "active_rules={} total_violations={total_violations}",
                 rules.len()
@@ -770,8 +990,25 @@ impl BanItemService {
         if !log_lines.is_empty() {
             panel = panel.with_widget(PanelWidget::log(log_lines));
         }
+        panel = panel.with_evidence(EvidenceRef::new("log", LOG_FILE).with_label("Violation log"));
         panel
     }
+}
+
+fn push_log_entry(state: &mut BanState, entry: BanLogEntry) {
+    if state.log.len() >= LOG_LIMIT {
+        state.log.remove(0);
+    }
+    state.log.push(entry);
+    state.revision = state.revision.wrapping_add(1);
+}
+
+fn write_log(dir: &Path, log: &StoredLog) -> Result<(), String> {
+    let path = confined_write_path(dir, Path::new(LOG_FILE))
+        .map_err(|err| format!("resolve {LOG_FILE}: {err}"))?;
+    let json =
+        serde_json::to_vec_pretty(log).map_err(|err| format!("serialize {LOG_FILE}: {err}"))?;
+    atomic_write(&path, &json).map_err(|err| format!("write {}: {err}", path.display()))
 }
 
 /// Returns the exact slot capacity of an inventory kind, including modded custom sizes.
@@ -839,7 +1076,21 @@ fn server_blocks_item_id(
     {
         return false;
     }
-    service.record_violation(&rule.pattern);
+    let player_name = player.and_then(|player_id| {
+        server
+            .online_players()
+            .into_iter()
+            .find(|entry| entry.id == player_id)
+            .map(|entry| entry.name)
+    });
+    service.record_violation_context(
+        &rule.pattern,
+        Some(item_id),
+        action.map(BanAction::as_str),
+        world,
+        player.map(PlayerId::as_u128),
+        player_name.as_deref(),
+    );
     true
 }
 
@@ -922,13 +1173,108 @@ impl Default for SunriseBanitemPlugin {
 fn command_help() -> String {
     [
         "Usage: /banitem <subcommand:subcommand> [arguments:arguments]",
-        "  /banitem add <pattern:pattern> [actions:actions] [reason:reason]",
+        "  /banitem add <pattern:pattern> [actions:actions] [world=<w1,w2>] [nbt=<path=value;...>] [reason:reason]",
         "  /banitem remove <pattern:pattern>",
         "  /banitem list",
-        "  /banitem check <item:item> [action:action]",
+        "  /banitem check <item:item> [action:action] [world=<world>] [nbt=<path=value;...>]",
+        "  /banitem scan",
+        "  /banitem log [limit:int]",
         "  /banitem reload",
     ]
     .join("\n")
+}
+
+fn parse_cli_nbt_value(raw: &str) -> Result<NbtPredicate, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("NBT value must not be empty".to_owned());
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "true" => return Ok(NbtPredicate::Bool(true)),
+        "false" => return Ok(NbtPredicate::Bool(false)),
+        _ => {}
+    }
+    if let Ok(value) = trimmed.parse::<i64>() {
+        return Ok(NbtPredicate::Int(value));
+    }
+    if let Ok(value) = trimmed.parse::<f64>()
+        && value.is_finite()
+    {
+        return Ok(NbtPredicate::Float(value));
+    }
+    if trimmed.len() >= 2
+        && (trimmed.starts_with('"') && trimmed.ends_with('"')
+            || trimmed.starts_with('\'') && trimmed.ends_with('\''))
+    {
+        return Ok(NbtPredicate::String(
+            trimmed[1..trimmed.len() - 1].to_owned(),
+        ));
+    }
+    Ok(NbtPredicate::String(trimmed.to_owned()))
+}
+
+fn parse_cli_nbt(raw: &str) -> Result<BTreeMap<String, NbtPredicate>, String> {
+    let mut predicates = BTreeMap::new();
+    for part in raw.split(';').filter(|part| !part.trim().is_empty()) {
+        let Some((path, value)) = part.split_once('=') else {
+            return Err(format!(
+                "invalid NBT predicate '{part}' (expected <path>=<value>)"
+            ));
+        };
+        let path = path.trim();
+        if path.is_empty()
+            || path.chars().any(char::is_whitespace)
+            || path.chars().any(char::is_control)
+        {
+            return Err(format!("invalid NBT path '{path}'"));
+        }
+        predicates.insert(path.to_owned(), parse_cli_nbt_value(value)?);
+    }
+    if predicates.is_empty() {
+        return Err("NBT predicate list must not be empty".to_owned());
+    }
+    Ok(predicates)
+}
+
+fn parse_cli_worlds(raw: &str) -> Result<Vec<String>, String> {
+    let worlds: Vec<String> = raw
+        .split(',')
+        .map(|world| world.trim().to_ascii_lowercase())
+        .filter(|world| !world.is_empty())
+        .collect();
+    if worlds.is_empty() {
+        return Err("world list must not be empty".to_owned());
+    }
+    Ok(worlds)
+}
+
+fn nbt_predicate_to_value(predicate: &NbtPredicate) -> NbtValue {
+    match predicate {
+        NbtPredicate::Bool(value) => NbtValue::Byte(if *value { 1 } else { 0 }),
+        NbtPredicate::Int(value) => i32::try_from(*value)
+            .map(NbtValue::Int)
+            .unwrap_or(NbtValue::Long(*value)),
+        NbtPredicate::Float(value) => NbtValue::Double(*value),
+        NbtPredicate::String(value) => NbtValue::String(value.clone()),
+        NbtPredicate::List(values) => {
+            NbtValue::List(values.iter().map(nbt_predicate_to_value).collect())
+        }
+        NbtPredicate::Compound(values) => {
+            let mut compound = NbtCompound::new();
+            for (key, value) in values {
+                compound.insert(key.clone(), nbt_predicate_to_value(value));
+            }
+            NbtValue::Compound(compound)
+        }
+    }
+}
+
+fn nbt_compound_from_cli(predicates: &BTreeMap<String, NbtPredicate>) -> NbtCompound {
+    let mut compound = NbtCompound::new();
+    for (path, predicate) in predicates {
+        compound.insert(path.clone(), nbt_predicate_to_value(predicate));
+    }
+    compound
 }
 
 fn format_rule(rule: &BanRule) -> String {
@@ -967,7 +1313,7 @@ fn run_banitem_command(
         "add" => {
             if tokens.len() < 2 {
                 return CommandResult::Usage(
-                    "/banitem add <pattern:pattern> [actions:actions] [reason:reason]".to_owned(),
+                    "/banitem add <pattern:pattern> [actions:actions] [world=<w1,w2>] [nbt=<path=value;...>] [reason:reason]".to_owned(),
                 );
             }
             let pattern = tokens[1];
@@ -982,13 +1328,61 @@ fn run_banitem_command(
                 set.insert(BanAction::All);
                 set
             };
-            let reason = rest.join(" ");
+            let mut worlds: Option<Vec<String>> = None;
+            let mut nbt = BTreeMap::new();
+            let mut reason_parts: Vec<&str> = Vec::new();
+            let mut index = 0;
+            while index < rest.len() {
+                let token = rest[index];
+                if let Some(raw) = token.strip_prefix("world=") {
+                    match parse_cli_worlds(raw) {
+                        Ok(parsed) => worlds = Some(parsed),
+                        Err(err) => return CommandResult::Usage(err),
+                    }
+                } else if let Some(raw) = token.strip_prefix("nbt=") {
+                    match parse_cli_nbt(raw) {
+                        Ok(parsed) => nbt.extend(parsed),
+                        Err(err) => return CommandResult::Usage(err),
+                    }
+                } else if token == "--world" || token == "--nbt" {
+                    index += 1;
+                    let Some(value) = rest.get(index) else {
+                        return CommandResult::Usage(format!("{token} requires a value"));
+                    };
+                    if token == "--world" {
+                        match parse_cli_worlds(value) {
+                            Ok(parsed) => worlds = Some(parsed),
+                            Err(err) => return CommandResult::Usage(err),
+                        }
+                    } else {
+                        match parse_cli_nbt(value) {
+                            Ok(parsed) => nbt.extend(parsed),
+                            Err(err) => return CommandResult::Usage(err),
+                        }
+                    }
+                } else {
+                    reason_parts.push(token);
+                }
+                index += 1;
+            }
+            let reason = reason_parts.join(" ");
             let rule = match BanRule::new(pattern, actions, reason) {
-                Ok(rule) => rule,
+                Ok(rule) => rule.with_worlds(worlds).with_raw_components(nbt),
                 Err(err) => return CommandResult::Usage(format!("invalid pattern: {err}")),
             };
             let pattern = rule.pattern.clone();
             let action_label = format_actions(&rule.actions);
+            let worlds_label = rule
+                .worlds
+                .as_ref()
+                .filter(|list| !list.is_empty())
+                .map(|list| format!(" worlds={}", list.join(",")))
+                .unwrap_or_default();
+            let nbt_label = if rule.raw_components.is_empty() {
+                String::new()
+            } else {
+                format!(" nbt={}", rule.raw_components.len())
+            };
             let persisted = {
                 let config = ScopedConfigStore::new(server.config(), PLUGIN_NAME);
                 service.add_rule_persisted(rule, &config)
@@ -1003,7 +1397,8 @@ fn run_banitem_command(
                 }
             };
             let verb = if replaced { "Updated" } else { "Added" };
-            let message = format!("{verb} ban rule '{pattern}' ({action_label})");
+            let message =
+                format!("{verb} ban rule '{pattern}' ({action_label}){worlds_label}{nbt_label}");
             sink.send_message(&message);
             CommandResult::Ok(Some(message))
         }
@@ -1049,26 +1444,51 @@ fn run_banitem_command(
             CommandResult::Ok(Some(lines.join("\n")))
         }
         "check" => {
-            if tokens.len() < 2 || tokens.len() > 3 {
+            if tokens.len() < 2 {
                 return CommandResult::Usage(
-                    "/banitem check <item:item> [action:action]".to_owned(),
+                    "/banitem check <item:item> [action:action] [world=<world>] [nbt=<path=value;...>]"
+                        .to_owned(),
                 );
             }
             let item = normalize_item_ref(tokens[1]);
-            let action = if let Some(token) = tokens.get(2) {
-                match BanAction::parse(token) {
-                    Some(action) => Some(action),
-                    None => {
-                        return CommandResult::Usage(format!("unknown ban action '{token}'"));
+            let mut action = None;
+            let mut world: Option<String> = None;
+            let mut nbt = BTreeMap::new();
+            for token in &tokens[2..] {
+                if let Some(raw) = token.strip_prefix("world=") {
+                    match parse_cli_worlds(raw) {
+                        Ok(worlds) => world = worlds.into_iter().next(),
+                        Err(err) => return CommandResult::Usage(err),
                     }
+                } else if let Some(raw) = token.strip_prefix("nbt=") {
+                    match parse_cli_nbt(raw) {
+                        Ok(parsed) => nbt.extend(parsed),
+                        Err(err) => return CommandResult::Usage(err),
+                    }
+                } else if action.is_none() {
+                    match BanAction::parse(token) {
+                        Some(parsed) => action = Some(parsed),
+                        None => {
+                            return CommandResult::Usage(format!("unknown ban action '{token}'"));
+                        }
+                    }
+                } else {
+                    return CommandResult::Usage(format!(
+                        "unexpected argument '{token}'; use world=<world> or nbt=<path=value;...>"
+                    ));
                 }
-            } else {
-                None
-            };
+            }
+            let compound = nbt_compound_from_cli(&nbt);
             let matched = {
                 let lookup: Option<&dyn RegistryLookup> =
                     server.registry_lookup().map(|lookup| &*lookup);
-                service.find_match_with_context(&item, None, action, None, lookup)
+                service.find_match_with_context(
+                    &item,
+                    (!nbt.is_empty()).then_some(&compound),
+                    action,
+                    world.as_deref(),
+                    lookup,
+                )
             };
             let message = match matched {
                 Some(rule) => format!(
@@ -1081,6 +1501,136 @@ fn run_banitem_command(
             };
             sink.send_message(&message);
             CommandResult::Ok(Some(message))
+        }
+        "scan" => {
+            let online = server.online_players();
+            let mut targets = Vec::new();
+            for entry in online {
+                let mut world = None;
+                let mut stacks: Vec<Option<(String, NbtCompound, u8)>> =
+                    vec![None; inventory_size(InventoryKind::Player)];
+                server.with_player(entry.id, &mut |view| {
+                    world = Some(view.location().world.as_str().to_owned());
+                    let contents = view.inventory().get_contents();
+                    stacks = contents
+                        .into_iter()
+                        .map(|slot| {
+                            slot.map(|item| {
+                                (
+                                    item.material.to_string(),
+                                    item.raw_components().clone(),
+                                    item.amount,
+                                )
+                            })
+                        })
+                        .collect();
+                });
+                if let Some(world) = world {
+                    targets.push((entry.id, entry.name, world, stacks));
+                }
+            }
+
+            let mut removals: Vec<(PlayerId, usize, String, String, u64, String)> = Vec::new();
+            for (player_id, player_name, world, stacks) in &targets {
+                for (slot, stack) in stacks.iter().enumerate() {
+                    let Some((item_id, components, amount)) = stack else {
+                        continue;
+                    };
+                    let matched = {
+                        let lookup: Option<&dyn RegistryLookup> =
+                            server.registry_lookup().map(|lookup| &*lookup);
+                        service.find_match_with_context(
+                            item_id,
+                            Some(components),
+                            None,
+                            Some(world),
+                            lookup,
+                        )
+                    };
+                    let Some(rule) = matched else {
+                        continue;
+                    };
+                    if player_bypasses(server.permissions(), *player_id, &rule.pattern) {
+                        continue;
+                    }
+                    removals.push((
+                        *player_id,
+                        slot,
+                        player_name.clone(),
+                        world.clone(),
+                        u64::from(*amount),
+                        rule.pattern,
+                    ));
+                }
+            }
+
+            let mut removed_stacks = 0usize;
+            let mut removed_items = 0u64;
+            let mut affected_players = BTreeSet::new();
+            for (player_id, slot, player_name, world, amount, pattern) in &removals {
+                let mut item_id = String::new();
+                let cleared = server.with_player(*player_id, &mut |view| {
+                    if let Ok(Some(stack)) = view.inventory().get(*slot) {
+                        item_id = stack.material.to_string();
+                    }
+                    let _ = view.inventory_mut().set(*slot, None);
+                });
+                if cleared {
+                    removed_stacks += 1;
+                    removed_items = removed_items.saturating_add(*amount);
+                    affected_players.insert(*player_id);
+                    service.record_scan_removal(
+                        pattern,
+                        &item_id,
+                        world,
+                        player_id.as_u128(),
+                        player_name,
+                        &format!("slot={slot} amount={amount}"),
+                    );
+                }
+            }
+            if removed_stacks > 0 {
+                service.persist_log_async();
+            }
+            let message = format!(
+                "{PLUGIN_NAME}: scan removed {removed_stacks} stack(s) ({removed_items} item(s)) from {} player(s)",
+                affected_players.len()
+            );
+            sink.send_message(&message);
+            CommandResult::Ok(Some(message))
+        }
+        "log" => {
+            let limit = tokens
+                .get(1)
+                .and_then(|raw| raw.parse::<usize>().ok())
+                .unwrap_or(20)
+                .clamp(1, 100);
+            let entries = service.log_entries();
+            if entries.is_empty() {
+                let message = "No violation log entries recorded.".to_owned();
+                sink.send_message(&message);
+                return CommandResult::Ok(Some(message));
+            }
+            let start = entries.len().saturating_sub(limit);
+            let lines: Vec<String> = entries[start..]
+                .iter()
+                .map(|entry| {
+                    format!(
+                        "{} {} {} {} {} {} {}",
+                        entry.timestamp_ms,
+                        entry.kind,
+                        entry.pattern,
+                        entry.item_id.as_deref().unwrap_or("-"),
+                        entry.action.as_deref().unwrap_or("-"),
+                        entry.world.as_deref().unwrap_or("-"),
+                        entry.player_name.as_deref().unwrap_or("-")
+                    )
+                })
+                .collect();
+            for line in &lines {
+                sink.send_message(line);
+            }
+            CommandResult::Ok(Some(lines.join("\n")))
         }
         "reload" => {
             let loaded = {
@@ -1123,6 +1673,11 @@ impl Plugin for SunriseBanitemPlugin {
             config.load_raw(RULES_FILE)?
         };
         self.service.load_from(loaded.as_deref())?;
+        self.service.set_data_dir(ctx.data_dir());
+        if let Err(err) = self.service.load_log() {
+            ctx.logger()
+                .warn(PLUGIN_NAME, &format!("failed to load violation log: {err}"));
+        }
         ctx.register_service(Arc::clone(&self.service))?;
 
         let place_service = Arc::clone(&self.service);
@@ -1416,12 +1971,19 @@ impl Plugin for SunriseBanitemPlugin {
             let config = ctx.config();
             self.service.persist(&config)
         };
+        if let Err(err) = self.service.persist_log() {
+            ctx.logger().warn(
+                PLUGIN_NAME,
+                &format!("failed to persist violation log: {err}"),
+            );
+        }
         ctx.logger().info(PLUGIN_NAME, "disabled");
         result
     }
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
     use sunrise_plugin_sdk::permission::{MapPermissionProvider, Tristate};
@@ -1916,5 +2478,77 @@ mod tests {
                 .iter()
                 .any(|evidence| evidence.id == RULES_FILE)
         );
+        assert!(
+            panel
+                .evidence
+                .iter()
+                .any(|evidence| evidence.id == LOG_FILE)
+        );
+    }
+
+    #[test]
+    fn cli_nbt_and_world_predicates_parse() {
+        let nbt = parse_cli_nbt("gregtech:data.tier=4;flag=true;name=\"crash\"").unwrap();
+        assert_eq!(nbt.get("gregtech:data.tier"), Some(&NbtPredicate::Int(4)));
+        assert_eq!(nbt.get("flag"), Some(&NbtPredicate::Bool(true)));
+        assert_eq!(
+            nbt.get("name"),
+            Some(&NbtPredicate::String("crash".to_owned()))
+        );
+        assert_eq!(
+            parse_cli_worlds("Overworld, world_nether").unwrap(),
+            vec!["overworld".to_owned(), "world_nether".to_owned()]
+        );
+        assert!(parse_cli_nbt("missing-separator").is_err());
+        let compound = nbt_compound_from_cli(&nbt);
+        assert_eq!(compound.get("flag"), Some(&NbtValue::Byte(1)));
+    }
+
+    #[test]
+    fn crash_restart_restores_violation_log_and_counters() {
+        let dir = std::env::temp_dir().join(format!(
+            "sunrise-banitem-restart-{}-{}",
+            std::process::id(),
+            current_millis()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let first = BanItemService::new();
+        first.set_data_dir(dir.clone());
+        first.record_violation_context(
+            "gregtech:hv_macerator",
+            Some("gregtech:hv_macerator"),
+            Some("place"),
+            Some("overworld"),
+            Some(7),
+            Some("Alice"),
+        );
+        first.persist_log().expect("persist log");
+
+        let restarted = BanItemService::new();
+        restarted.set_data_dir(dir.clone());
+        assert!(restarted.load_log().expect("load log"));
+        assert_eq!(restarted.total_violations(), 1);
+        let entries = restarted.log_entries();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].kind, "violation");
+        assert_eq!(entries[0].player_name.as_deref(), Some("Alice"));
+        assert_eq!(entries[0].world.as_deref(), Some("overworld"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn log_paths_are_confined_against_traversal_and_symlinks() {
+        let dir = std::env::temp_dir().join(format!(
+            "sunrise-banitem-confined-{}-{}",
+            std::process::id(),
+            current_millis()
+        ));
+        std::fs::create_dir_all(dir.join("real")).expect("real");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.join("real"), dir.join("link")).expect("symlink");
+        assert!(confined_write_path(&dir, Path::new("../escape.json")).is_err());
+        #[cfg(unix)]
+        assert!(confined_write_path(&dir, Path::new("link/log.json")).is_err());
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
